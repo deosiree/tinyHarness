@@ -1,0 +1,121 @@
+:root {
+  color-scheme: dark;
+  --bg: #0b0f17;
+  --panel: #111827;
+  --card: #161f30;
+  --border: #25324a;
+  --text: #e5edf8;
+  --muted: #8fa3bf;
+  --accent: #38bdf8;
+  --green: #34d399;
+  --amber: #fbbf24;
+  --red: #f87171;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+
+.th-shell { min-height: 100vh; display: flex; flex-direction: column; }
+.th-header {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel);
+}
+.th-brand { display: flex; align-items: center; gap: 10px; }
+.th-brand h1 { margin: 0; font-size: 16px; letter-spacing: 0.3px; }
+.th-badge {
+  font-size: 11px; padding: 2px 8px; border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.3);
+}
+.th-pool-bar { display: flex; gap: 16px; font-size: 12px; color: var(--muted); align-items: center; }
+.th-pool-bar strong { color: var(--text); }
+
+.th-grid {
+  flex: 1; display: grid; grid-template-columns: 310px 1fr 330px; gap: 14px; padding: 14px;
+}
+.th-panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.th-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+}
+.th-section-title {
+  margin: 0 0 10px; font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 6px;
+}
+
+.th-form { display: flex; flex-direction: column; gap: 8px; }
+.th-form input, .th-form textarea {
+  width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 8px 10px; font-size: 13px;
+}
+.th-btn-primary, .th-btn-secondary, .th-btn-fork, .th-btn-approve, .th-btn-reject {
+  border: 0; border-radius: 6px; padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.th-btn-primary { background: var(--accent); color: #06131f; }
+.th-btn-secondary { background: var(--card); color: var(--text); border: 1px solid var(--border); }
+.th-btn-fork {
+  display: inline-flex; align-items: center; gap: 4px;
+  background: rgba(56, 189, 248, 0.12); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35);
+}
+.th-btn-approve { background: var(--green); color: #052e1e; }
+.th-btn-reject { background: rgba(248, 113, 113, 0.18); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.4); }
+.th-btn-row { display: flex; gap: 8px; margin-top: 8px; }
+
+.th-approval-card { border-color: rgba(251, 191, 36, 0.5); }
+.th-approval-item { padding: 8px; background: var(--card); border-radius: 6px; font-size: 12px; }
+.th-code-inline { display: block; margin: 6px 0; font-family: ui-monospace, monospace; color: var(--amber); word-break: break-all; }
+
+.th-session-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.th-session-item {
+  padding: 10px; border-radius: 8px; background: var(--card); border: 1px solid transparent; cursor: pointer;
+}
+.th-session-item.active { border-color: var(--accent); }
+.th-session-item.is-fork { margin-left: 14px; border-left: 2px solid var(--accent); }
+.th-session-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; }
+.th-session-meta { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: var(--muted); }
+
+.th-status { font-size: 10px; padding: 2px 6px; border-radius: 4px; text-transform: uppercase; }
+.th-status-completed { background: rgba(52, 211, 153, 0.15); color: var(--green); }
+.th-status-waiting_approval { background: rgba(251, 191, 36, 0.18); color: var(--amber); }
+.th-status-running { background: rgba(56, 189, 248, 0.15); color: var(--accent); }
+.th-status-failed { background: rgba(248, 113, 113, 0.18); color: var(--red); }
+
+.th-timeline {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+}
+.th-steps { display: flex; flex-direction: column; gap: 10px; }
+.th-step { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+.th-step-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 12px; }
+.th-step-label { display: flex; align-items: center; gap: 8px; }
+.th-seq { font-family: ui-monospace, monospace; color: var(--accent); }
+.th-snap-tag {
+  font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 6px;
+  border-radius: 4px; background: rgba(52, 211, 153, 0.12); color: var(--green);
+}
+.th-step-actions { display: flex; align-items: center; gap: 10px; }
+.th-pre {
+  margin: 4px 0; padding: 8px; border-radius: 6px; background: var(--bg);
+  font-family: ui-monospace, monospace; font-size: 11px; overflow-x: auto; white-space: pre-wrap;
+}
+.th-diff-box { margin-top: 8px; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.th-diff-title { font-size: 11px; padding: 4px 8px; background: #0e1624; color: var(--muted); }
+.th-diff { margin: 0; padding: 8px; background: #080c14; font-family: ui-monospace, monospace; font-size: 11px; overflow-x: auto; }
+.diff-add { color: var(--green); }
+.diff-del { color: var(--red); }
+
+.th-token-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--bg); margin-bottom: 10px; }
+.seg-sys { background: #60a5fa; }
+.seg-tools { background: #a78bfa; }
+.seg-hist { background: #34d399; }
+.th-token-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted); }
+.th-token-legend strong { color: var(--text); }
+
+.th-eval-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.th-eval-head .th-section-title { margin: 0; }
+.th-eval-list { display: flex; flex-direction: column; gap: 8px; }
+.th-eval-item { padding: 10px; background: var(--card); border-radius: 8px; border: 1px solid var(--border); }
+.th-eval-top { display: flex; justify-content: space-between; align-items: center; font-size: 13px; margin-bottom: 6px; }
+.th-eval-metrics { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
+.th-muted { color: var(--muted); font-size: 12px; }
+
+@media (max-width: 1080px) {
+  .th-grid { grid-template-columns: 1fr; }
+}

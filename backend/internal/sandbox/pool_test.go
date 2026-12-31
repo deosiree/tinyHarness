@@ -1,0 +1,82 @@
+package sandbox_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"tinyharness/internal/sandbox"
+)
+
+func TestWarmPool_PrewarmAcquireAndHibernatePreservesWorkspace(t *testing.T) {
+	ctx := context.Background()
+	wm, err := sandbox.NewGitWorkspaceManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewGitWorkspaceManager: %v", err)
+	}
+	paths, err := wm.Init(ctx, "ws-pool-1", map[string]string{
+		"hello.txt": "persistent-data\n",
+	})
+	if err != nil {
+		t.Fatalf("Init workspace: %v", err)
+	}
+
+	// Simulated cold start latency to prove warm pool eliminates cold start overhead.
+	base := sandbox.NewLocalProvider(sandbox.LocalProviderConfig{
+		SimulatedColdStart: 40 * time.Millisecond,
+	})
+	pool := sandbox.NewWarmPool(base, sandbox.WarmPoolConfig{
+		TargetWarm: 2,
+		IdleTTL:    100 * time.Millisecond,
+	})
+	defer pool.Close(ctx)
+
+	if err := pool.Warmup(ctx); err != nil {
+		t.Fatalf("Warmup failed: %v", err)
+	}
+
+	// Warm acquire should be much faster than simulated 40ms cold start.
+	inst, meta, err := pool.Acquire(ctx, "ws-pool-1", paths.WorkDir, sandbox.SandboxSpec{
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+	if !meta.FromWarmPool {
+		t.Fatalf("expected acquisition to hit warm pool, got meta=%+v", meta)
+	}
+	if meta.AcquireDuration >= 35*time.Millisecond {
+		t.Fatalf("expected warm acquire < 35ms, got %v", meta.AcquireDuration)
+	}
+
+	// Execute command inside sandbox bound to persistent workspace.
+	res, err := pool.Exec(ctx, inst.ID, sandbox.ExecCommand{
+		Command: "cat hello.txt && echo 'written-in-sandbox' > out.txt",
+		Timeout: 5 * time.Second,
+	})
+	if err != nil || res.ExitCode != 0 || !strings.Contains(res.Stdout, "persistent-data") {
+		t.Fatalf("Exec failed: res=%+v err=%v", res, err)
+	}
+
+	// Hibernate compute instance (storage-compute separation): sandbox stops, files survive!
+	if err := pool.Hibernate(ctx, inst.ID); err != nil {
+		t.Fatalf("Hibernate failed: %v", err)
+	}
+	outContent, err := wm.ReadFile(ctx, "ws-pool-1", "out.txt")
+	if err != nil || strings.TrimSpace(outContent) != "written-in-sandbox" {
+		t.Fatalf("workspace file must survive sandbox hibernation: got %q err=%v", outContent, err)
+	}
+
+	// Re-acquiring for the same workspace mounts the preserved state in a fresh compute instance.
+	inst2, _, err := pool.Acquire(ctx, "ws-pool-1", paths.WorkDir, sandbox.SandboxSpec{
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("second Acquire failed: %v", err)
+	}
+	res2, err := pool.Exec(ctx, inst2.ID, sandbox.ExecCommand{Command: "cat out.txt"})
+	if err != nil || strings.TrimSpace(res2.Stdout) != "written-in-sandbox" {
+		t.Fatalf("re-attached sandbox did not see persisted workspace file: res=%+v err=%v", res2, err)
+	}
+}

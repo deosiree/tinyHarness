@@ -1,0 +1,25 @@
+# Go
+backend/bin/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Data / Local runtime
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+backend/web/dist/*
+!backend/web/dist/.gitkeep
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
