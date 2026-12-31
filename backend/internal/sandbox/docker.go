@@ -70,23 +70,13 @@ func (d *DockerProvider) AttachWorkspace(_ context.Context, sandboxID, workspace
 	return nil
 }
 
-func (d *DockerProvider) Exec(ctx context.Context, sandboxID string, cmd ExecCommand) (*ExecResult, error) {
+func (d *DockerProvider) BuildRunArgs(sandboxID string, cmd ExecCommand) ([]string, error) {
 	d.mu.RLock()
 	di, ok := d.instances[sandboxID]
 	d.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("docker sandbox %s not found", sandboxID)
 	}
-
-	timeout := cmd.Timeout
-	if timeout <= 0 {
-		timeout = di.spec.Timeout
-	}
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	execCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 
 	args := []string{
 		"run", "--rm",
@@ -109,6 +99,31 @@ func (d *DockerProvider) Exec(ctx context.Context, sandboxID string, cmd ExecCom
 		args = append(args, "-e", fmt.Sprintf("%s=%s", k, v))
 	}
 	args = append(args, di.spec.Image, "sh", "-c", cmd.Command)
+	return args, nil
+}
+
+func (d *DockerProvider) Exec(ctx context.Context, sandboxID string, cmd ExecCommand) (*ExecResult, error) {
+	d.mu.RLock()
+	di, ok := d.instances[sandboxID]
+	d.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("docker sandbox %s not found", sandboxID)
+	}
+
+	timeout := cmd.Timeout
+	if timeout <= 0 {
+		timeout = di.spec.Timeout
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	args, err := d.BuildRunArgs(sandboxID, cmd)
+	if err != nil {
+		return nil, err
+	}
 
 	start := time.Now()
 	proc := exec.CommandContext(execCtx, "docker", args...)
@@ -116,7 +131,7 @@ func (d *DockerProvider) Exec(ctx context.Context, sandboxID string, cmd ExecCom
 	proc.Stdout = &stdout
 	proc.Stderr = &stderr
 
-	err := proc.Run()
+	err = proc.Run()
 	dur := time.Since(start).Milliseconds()
 
 	exitCode := 0

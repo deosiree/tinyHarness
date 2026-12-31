@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"tinyharness/internal/gateway"
 	"tinyharness/internal/harness"
 	"tinyharness/internal/model"
 	"tinyharness/internal/sandbox"
@@ -24,6 +25,8 @@ type EvalTrigger interface {
 
 type Dependencies struct {
 	Store       store.Store
+	Workspace   sandbox.WorkspaceManager
+	Policy      gateway.PolicyEngine
 	Runner      *harness.Runner
 	Pool        *sandbox.WarmPool
 	Events      *harness.EventHub
@@ -44,6 +47,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 				"service": "tinyHarness",
 			})
 		})
+
+		registerSandboxRoutes(api, deps)
 
 		// Sessions & Time-Travel Fork
 		api.GET("/sessions", func(c *gin.Context) {

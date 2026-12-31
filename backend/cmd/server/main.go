@@ -90,12 +90,13 @@ func main() {
 		log.Printf("tinyHarness LLM mode: DemoProvider (set OPENAI_API_KEY for live model)")
 	}
 
+	policy := gateway.NewDefaultPolicyEngine()
 	events := harness.NewEventHub()
 	runner := harness.NewRunner(harness.Dependencies{
 		Store:     st,
 		Workspace: wm,
 		Pool:      pool,
-		Policy:    gateway.NewDefaultPolicyEngine(),
+		Policy:    policy,
 		LLM:       llmProvider,
 		Events:    events,
 	})
@@ -103,6 +104,8 @@ func main() {
 
 	router := handler.NewRouter(handler.Dependencies{
 		Store:       st,
+		Workspace:   wm,
+		Policy:      policy,
 		Runner:      runner,
 		Pool:        pool,
 		Events:      events,

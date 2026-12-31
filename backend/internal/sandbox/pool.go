@@ -119,6 +119,17 @@ func (p *WarmPool) Acquire(ctx context.Context, workspaceID, workDir string, spe
 	}, nil
 }
 
+func (p *WarmPool) GetActive(sandboxID string) (*SandboxInstance, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	inst, ok := p.active[sandboxID]
+	if !ok {
+		return nil, false
+	}
+	cp := *inst
+	return &cp, true
+}
+
 func (p *WarmPool) Exec(ctx context.Context, sandboxID string, cmd ExecCommand) (*ExecResult, error) {
 	return p.provider.Exec(ctx, sandboxID, cmd)
 }
