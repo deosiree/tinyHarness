@@ -15,6 +15,7 @@ data/
 # Node / Frontend
 node_modules/
 frontend/dist/
+*.tsbuildinfo
 backend/web/dist/*
 !backend/web/dist/.gitkeep
 
