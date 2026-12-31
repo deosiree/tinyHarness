@@ -1,0 +1,218 @@
+package harness_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"tinyharness/internal/gateway"
+	"tinyharness/internal/harness"
+	"tinyharness/internal/llm"
+	"tinyharness/internal/model"
+	"tinyharness/internal/sandbox"
+	"tinyharness/internal/store"
+)
+
+func setupHarnessTestEnv(t *testing.T, provider llm.Provider) (*harness.Runner, store.Store, sandbox.WorkspaceManager, *sandbox.WarmPool) {
+	t.Helper()
+	st, err := store.NewSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	wm, err := sandbox.NewGitWorkspaceManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewGitWorkspaceManager: %v", err)
+	}
+	pool := sandbox.NewWarmPool(sandbox.NewLocalProvider(sandbox.LocalProviderConfig{}), sandbox.WarmPoolConfig{
+		TargetWarm: 1,
+	})
+	_ = pool.Warmup(context.Background())
+	t.Cleanup(func() { pool.Close(context.Background()) })
+
+	runner := harness.NewRunner(harness.Dependencies{
+		Store:     st,
+		Workspace: wm,
+		Pool:      pool,
+		Policy:    gateway.NewDefaultPolicyEngine(),
+		LLM:       provider,
+		Events:    harness.NewEventHub(),
+	})
+	return runner, st, wm, pool
+}
+
+func TestContextManager_TokenBreakdownAndCompaction(t *testing.T) {
+	cm := harness.NewDefaultContextManager()
+	msgs := []llm.Message{
+		{Role: "user", Content: "Please fix the bug in math.go"},
+	}
+	for i := 0; i < 12; i++ {
+		msgs = append(msgs, llm.Message{
+			Role:    "tool",
+			Content: strings.Repeat("verbose test log output line\n", 30),
+		})
+	}
+	tools := harness.BuiltinToolDefinitions()
+
+	before := cm.Estimate("You are a coding agent.", tools, msgs)
+	if !cm.ShouldCompact(before, 600) {
+		t.Fatalf("expected compaction needed for %+v with limit 600", before)
+	}
+
+	compacted, res := cm.Compact(msgs, 4)
+	after := cm.Estimate("You are a coding agent.", tools, compacted)
+	if after.Total >= before.Total {
+		t.Fatalf("expected compacted tokens (%d) < before (%d)", after.Total, before.Total)
+	}
+	if res.DroppedMessages == 0 || !strings.Contains(compacted[0].Content, "Compacted summary") {
+		t.Fatalf("expected summary message in compacted history, got res=%+v first=%+v", res, compacted[0])
+	}
+}
+
+func TestRunner_MultiStepToolLoopWithAutoSnapshotAndTimeTravelFork(t *testing.T) {
+	ctx := context.Background()
+	scripted := llm.NewScriptedProvider([]llm.Response{
+		// Turn 1: inspect file
+		{
+			Thought: "Let me read calc.txt first.",
+			ToolCalls: []llm.ToolCall{
+				{ID: "tc-1", Name: "read_file", Args: map[string]any{"path": "calc.txt"}},
+			},
+		},
+		// Turn 2: fix file
+		{
+			Thought: "Fixing value from buggy to fixed.",
+			ToolCalls: []llm.ToolCall{
+				{ID: "tc-2", Name: "write_file", Args: map[string]any{"path": "calc.txt", "content": "result=42\n"}},
+			},
+		},
+		// Turn 3: verify via shell
+		{
+			Thought: "Verifying via shell.",
+			ToolCalls: []llm.ToolCall{
+				{ID: "tc-3", Name: "run_shell", Args: map[string]any{"cmd": "cat calc.txt"}},
+			},
+		},
+		// Turn 4: done
+		{
+			FinalText: "Fixed calc.txt to result=42 and verified.",
+		},
+		// Turn 5 (used by forked branch!): try alternative fix
+		{
+			Thought: "Trying alternative branch value.",
+			ToolCalls: []llm.ToolCall{
+				{ID: "tc-4", Name: "write_file", Args: map[string]any{"path": "calc.txt", "content": "result=99\n"}},
+			},
+		},
+		// Turn 6 (forked branch done)
+		{
+			FinalText: "Branch updated calc.txt to result=99.",
+		},
+	})
+
+	runner, st, wm, _ := setupHarnessTestEnv(t, scripted)
+	flags := model.DefaultHarnessFlags()
+	sess, err := runner.StartSession(ctx, harness.StartSessionRequest{
+		Title:  "Fix calc",
+		Prompt: "Fix calc.txt so result is 42",
+		Model:  "scripted-mock",
+		Flags:  flags,
+		InitialFiles: map[string]string{
+			"calc.txt": "result=0\n",
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartSession failed: %v", err)
+	}
+	if sess.Status != model.SessionStatusCompleted {
+		t.Fatalf("expected completed session, got %s (err=%s)", sess.Status, sess.ErrorMessage)
+	}
+
+	steps, err := st.ListSteps(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("ListSteps failed: %v", err)
+	}
+
+	// Find write_file step and verify snapshot + diff were recorded.
+	var readStepID, writeStepID string
+	for _, s := range steps {
+		if s.Kind == model.StepKindTool && s.ToolName == "read_file" {
+			readStepID = s.ID
+		}
+		if s.Kind == model.StepKindTool && s.ToolName == "write_file" {
+			writeStepID = s.ID
+			if s.SnapshotID == "" || !strings.Contains(s.DiffText, "+result=42") {
+				t.Fatalf("expected auto-snapshot and diff on write_file step, got snap=%q diff=%q", s.SnapshotID, s.DiffText)
+			}
+		}
+	}
+	if readStepID == "" || writeStepID == "" {
+		t.Fatalf("expected both read_file and write_file steps, got %+v", steps)
+	}
+
+	// Time-Travel Fork from read_file step (BEFORE write_file happened)!
+	forked, err := runner.ForkSession(ctx, sess.ID, readStepID, "Actually set result to 99 instead")
+	if err != nil {
+		t.Fatalf("ForkSession failed: %v", err)
+	}
+	if forked.ParentSessionID != sess.ID || forked.ForkFromStepID != readStepID {
+		t.Fatalf("unexpected fork lineage: %+v", forked)
+	}
+	if forked.Status != model.SessionStatusCompleted {
+		t.Fatalf("expected forked session completed, got %s", forked.Status)
+	}
+
+	// Parent workspace still has result=42, forked workspace has result=99!
+	parentFile, _ := wm.ReadFile(ctx, sess.WorkspaceID, "calc.txt")
+	forkFile, _ := wm.ReadFile(ctx, forked.WorkspaceID, "calc.txt")
+	if strings.TrimSpace(parentFile) != "result=42" || strings.TrimSpace(forkFile) != "result=99" {
+		t.Fatalf("expected isolated parent=42 and fork=99, got parent=%q fork=%q", parentFile, forkFile)
+	}
+}
+
+func TestRunner_ApprovalSuspendAndResume(t *testing.T) {
+	ctx := context.Background()
+	scripted := llm.NewScriptedProvider([]llm.Response{
+		// Turn 1: high-risk command requiring human approval
+		{
+			Thought: "Need to push changes.",
+			ToolCalls: []llm.ToolCall{
+				{ID: "tc-push", Name: "run_shell", Args: map[string]any{"cmd": "git push origin main"}},
+			},
+		},
+		// Turn 2: after approval/rejection resume
+		{
+			FinalText: "Handled push request cleanly.",
+		},
+	})
+
+	runner, st, _, _ := setupHarnessTestEnv(t, scripted)
+	sess, err := runner.StartSession(ctx, harness.StartSessionRequest{
+		Title:        "Approval Flow",
+		Prompt:       "Push branch",
+		Model:        "scripted-mock",
+		Flags:        model.DefaultHarnessFlags(),
+		InitialFiles: map[string]string{"README.md": "hi\n"},
+	})
+	if err != nil {
+		t.Fatalf("StartSession failed: %v", err)
+	}
+	if sess.Status != model.SessionStatusWaitingApproval {
+		t.Fatalf("expected session waiting_approval, got %s", sess.Status)
+	}
+
+	approvals, err := st.ListApprovalsBySession(ctx, sess.ID)
+	if err != nil || len(approvals) != 1 || approvals[0].Status != model.ApprovalStatusPending {
+		t.Fatalf("expected 1 pending approval, got %+v err=%v", approvals, err)
+	}
+
+	// Reject the push safely and verify the runner resumes and completes gracefully.
+	resumed, err := runner.ResolveApproval(ctx, approvals[0].ID, false, "do not push to main")
+	if err != nil {
+		t.Fatalf("ResolveApproval failed: %v", err)
+	}
+	if resumed.Status != model.SessionStatusCompleted {
+		t.Fatalf("expected session completed after rejection resume, got %s", resumed.Status)
+	}
+}
