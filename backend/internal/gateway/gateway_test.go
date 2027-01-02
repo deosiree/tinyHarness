@@ -1,11 +1,14 @@
 package gateway_test
 
 import (
+	"bufio"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"tinyharness/internal/gateway"
@@ -118,5 +121,70 @@ func TestEgressProxy_DomainAllowlistAndSecretSubstitution(t *testing.T) {
 	_ = blockedResp.Body.Close()
 	if blockedResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 Forbidden for non-allowlisted host, got %d", blockedResp.StatusCode)
+	}
+}
+
+func TestEgressProxy_ConnectTunnelAllowlist(t *testing.T) {
+	// Echo TCP server standing in for an allowlisted TLS upstream target.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 32)
+		n, _ := conn.Read(buf)
+		_, _ = conn.Write([]byte("echo:" + string(buf[:n])))
+	}()
+
+	proxySrv := httptest.NewServer(gateway.NewEgressProxy(gateway.EgressProxyConfig{
+		AllowedHosts: []string{"127.0.0.1"},
+	}))
+	defer proxySrv.Close()
+	proxyAddr := strings.TrimPrefix(proxySrv.URL, "http://")
+
+	// 1. Disallowed CONNECT host must be rejected with 403.
+	connDenied, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer connDenied.Close()
+	_, _ = io.WriteString(connDenied, "CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n")
+	respDenied, err := http.ReadResponse(bufio.NewReader(connDenied), nil)
+	if err != nil {
+		t.Fatalf("read denied CONNECT response: %v", err)
+	}
+	if respDenied.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed CONNECT host, got %d", respDenied.StatusCode)
+	}
+
+	// 2. Allowlisted CONNECT host establishes 200 tunnel and relays bytes bi-directionally.
+	connOK, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("dial proxy ok: %v", err)
+	}
+	defer connOK.Close()
+	target := ln.Addr().String()
+	_, _ = io.WriteString(connOK, "CONNECT "+target+" HTTP/1.1\r\nHost: "+target+"\r\n\r\n")
+	br := bufio.NewReader(connOK)
+	respOK, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read allowed CONNECT response: %v", err)
+	}
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 Connection Established, got %d", respOK.StatusCode)
+	}
+	_, _ = io.WriteString(connOK, "ping")
+	reply := make([]byte, 9)
+	if _, err := io.ReadFull(br, reply); err != nil {
+		t.Fatalf("read tunnel echo failed: %v", err)
+	}
+	if string(reply) != "echo:ping" {
+		t.Fatalf("expected echo:ping through CONNECT tunnel, got %q", string(reply))
 	}
 }

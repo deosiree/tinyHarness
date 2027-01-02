@@ -121,18 +121,21 @@ func registerSandboxRoutes(api *gin.RouterGroup, deps Dependencies) {
 			Cmd       string `json:"cmd"`
 			Cwd       string `json:"cwd"`
 			TimeoutMs int    `json:"timeout_ms"`
+			Approved  bool   `json:"approved"`
 		}
 		if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Cmd) == "" {
 			Fail(c, http.StatusBadRequest, 400, "cmd is required")
 			return
 		}
 
+		policyDecision := gateway.DecisionAllow
 		if deps.Policy != nil {
 			decision, reason := deps.Policy.Evaluate(c.Request.Context(), gateway.ToolCall{
 				ToolName: "run_shell",
 				Args:     map[string]any{"cmd": req.Cmd},
 			})
-			if decision == gateway.DecisionDeny {
+			switch decision {
+			case gateway.DecisionDeny:
 				c.JSON(http.StatusForbidden, Response{
 					Code:    403,
 					Message: reason,
@@ -141,6 +144,31 @@ func registerSandboxRoutes(api *gin.RouterGroup, deps Dependencies) {
 						"policy_reason":   reason,
 					},
 				})
+				return
+			case gateway.DecisionRequireApproval:
+				if !req.Approved {
+					c.JSON(http.StatusForbidden, Response{
+						Code:    403,
+						Message: reason,
+						Data: gin.H{
+							"policy_decision": decision,
+							"policy_reason":   reason,
+						},
+					})
+					return
+				}
+				policyDecision = gateway.Decision("approved")
+			default:
+				policyDecision = decision
+			}
+		}
+
+		resolvedWorkDir := inst.WorkDir
+		if strings.TrimSpace(req.Cwd) != "" {
+			var err error
+			resolvedWorkDir, err = sandbox.ResolveWorkspaceSubdir(inst.WorkDir, req.Cwd)
+			if err != nil {
+				Fail(c, http.StatusForbidden, 403, err.Error())
 				return
 			}
 		}
@@ -151,6 +179,7 @@ func registerSandboxRoutes(api *gin.RouterGroup, deps Dependencies) {
 		}
 		res, execErr := deps.Pool.Exec(c.Request.Context(), inst.ID, sandbox.ExecCommand{
 			Command: req.Cmd,
+			WorkDir: resolvedWorkDir,
 			Timeout: timeout,
 		})
 
@@ -167,7 +196,7 @@ func registerSandboxRoutes(api *gin.RouterGroup, deps Dependencies) {
 			"duration_ms":     int64(0),
 			"snapshot_id":     snapID,
 			"diff":            diffText,
-			"policy_decision": gateway.DecisionAllow,
+			"policy_decision": policyDecision,
 		}
 		if res != nil {
 			payload["stdout"] = res.Stdout

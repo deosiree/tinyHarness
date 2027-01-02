@@ -80,3 +80,48 @@ func TestWarmPool_PrewarmAcquireAndHibernatePreservesWorkspace(t *testing.T) {
 		t.Fatalf("re-attached sandbox did not see persisted workspace file: res=%+v err=%v", res2, err)
 	}
 }
+
+func TestWarmPool_IdleTTLAutoHibernateReaper(t *testing.T) {
+	ctx := context.Background()
+	wm, err := sandbox.NewGitWorkspaceManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewGitWorkspaceManager: %v", err)
+	}
+	paths, err := wm.Init(ctx, "ws-idle-1", map[string]string{"keep.txt": "still-here\n"})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	pool := sandbox.NewWarmPool(sandbox.NewLocalProvider(sandbox.LocalProviderConfig{}), sandbox.WarmPoolConfig{
+		TargetWarm:   1,
+		IdleTTL:      40 * time.Millisecond,
+		ReapInterval: 15 * time.Millisecond,
+	})
+	defer pool.Close(ctx)
+
+	inst, _, err := pool.Acquire(ctx, "ws-idle-1", paths.WorkDir, sandbox.SandboxSpec{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+
+	// Wait past IdleTTL so background reaper hibernates the idle compute sandbox automatically.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, active := pool.GetActive(inst.ID); !active {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, active := pool.GetActive(inst.ID); active {
+		t.Fatalf("expected idle sandbox %s to be auto-hibernated after IdleTTL", inst.ID)
+	}
+	if pool.Stats().Hibernations == 0 {
+		t.Fatalf("expected Hibernations counter > 0 after idle reap")
+	}
+
+	// Persistent workspace files must remain intact after auto-hibernation.
+	got, err := wm.ReadFile(ctx, "ws-idle-1", "keep.txt")
+	if err != nil || strings.TrimSpace(got) != "still-here" {
+		t.Fatalf("workspace file lost after idle reap: got %q err=%v", got, err)
+	}
+}

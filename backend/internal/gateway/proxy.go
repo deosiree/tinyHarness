@@ -3,9 +3,12 @@ package gateway
 import (
 	"bytes"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type EgressProxyConfig struct {
@@ -45,10 +48,12 @@ func NewEgressProxy(cfg EgressProxyConfig) *EgressProxy {
 }
 
 func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	host := strings.ToLower(r.URL.Hostname())
-	if host == "" {
-		host = strings.ToLower(strings.Split(r.Host, ":")[0])
+	if r.Method == http.MethodConnect {
+		p.handleConnect(w, r)
+		return
 	}
+
+	host := extractHostname(r)
 	if _, ok := p.allowedHosts[host]; !ok {
 		p.blockedCount.Add(1)
 		http.Error(w, "egress blocked: host not in allowlist", http.StatusForbidden)
@@ -100,6 +105,72 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+	targetAddr := r.Host
+	if targetAddr == "" {
+		targetAddr = r.URL.Host
+	}
+	host := extractHostname(r)
+	if _, ok := p.allowedHosts[host]; !ok {
+		p.blockedCount.Add(1)
+		http.Error(w, "egress CONNECT blocked: host not in allowlist", http.StatusForbidden)
+		return
+	}
+
+	upstreamConn, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	if err != nil {
+		http.Error(w, "egress CONNECT upstream error: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		_ = upstreamConn.Close()
+		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, clientBuf, err := hijacker.Hijack()
+	if err != nil {
+		_ = upstreamConn.Close()
+		return
+	}
+
+	p.allowedCount.Add(1)
+	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(upstreamConn, clientBuf)
+		if tc, ok := upstreamConn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(clientConn, upstreamConn)
+		if tc, ok := clientConn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	wg.Wait()
+	_ = upstreamConn.Close()
+	_ = clientConn.Close()
+}
+
+func extractHostname(r *http.Request) string {
+	host := strings.ToLower(r.URL.Hostname())
+	if host != "" {
+		return host
+	}
+	raw := r.Host
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		return strings.ToLower(h)
+	}
+	return strings.ToLower(raw)
 }
 
 func (p *EgressProxy) replaceSecrets(input string) (string, bool) {

@@ -7,9 +7,10 @@ import (
 )
 
 type WarmPoolConfig struct {
-	TargetWarm  int
-	IdleTTL     time.Duration
-	DefaultSpec SandboxSpec
+	TargetWarm   int
+	IdleTTL      time.Duration
+	ReapInterval time.Duration
+	DefaultSpec  SandboxSpec
 }
 
 type PoolStats struct {
@@ -32,14 +33,72 @@ type WarmPool struct {
 	coldStarts   int64
 	hibernations int64
 	closed       bool
+
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
 }
 
 func NewWarmPool(provider SandboxProvider, cfg WarmPoolConfig) *WarmPool {
-	return &WarmPool{
+	p := &WarmPool{
 		provider: provider,
 		cfg:      cfg,
 		active:   make(map[string]*SandboxInstance),
+		stopCh:   make(chan struct{}),
 	}
+	if cfg.IdleTTL > 0 {
+		interval := cfg.ReapInterval
+		if interval <= 0 {
+			interval = cfg.IdleTTL / 2
+			if interval < 10*time.Millisecond {
+				interval = 10 * time.Millisecond
+			}
+		}
+		p.wg.Add(1)
+		go p.reapLoop(interval)
+	}
+	return p
+}
+
+func (p *WarmPool) reapLoop(interval time.Duration) {
+	defer p.wg.Done()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			p.ReapIdle(ctx)
+			cancel()
+		case <-p.stopCh:
+			return
+		}
+	}
+}
+
+// ReapIdle hibernates active sandboxes that have been idle longer than IdleTTL.
+func (p *WarmPool) ReapIdle(ctx context.Context) int {
+	if p.cfg.IdleTTL <= 0 {
+		return 0
+	}
+	cutoff := time.Now().Add(-p.cfg.IdleTTL)
+	var expired []string
+
+	p.mu.Lock()
+	for id, inst := range p.active {
+		if inst.LastUsedAt.Before(cutoff) {
+			expired = append(expired, id)
+		}
+	}
+	p.mu.Unlock()
+
+	reaped := 0
+	for _, id := range expired {
+		if err := p.Hibernate(ctx, id); err == nil {
+			reaped++
+		}
+	}
+	return reaped
 }
 
 // Warmup pre-creates TargetWarm idle sandbox instances so Acquire avoids cold-start latency.
@@ -131,12 +190,29 @@ func (p *WarmPool) GetActive(sandboxID string) (*SandboxInstance, bool) {
 }
 
 func (p *WarmPool) Exec(ctx context.Context, sandboxID string, cmd ExecCommand) (*ExecResult, error) {
-	return p.provider.Exec(ctx, sandboxID, cmd)
+	p.mu.Lock()
+	if inst, ok := p.active[sandboxID]; ok {
+		inst.LastUsedAt = time.Now()
+	}
+	p.mu.Unlock()
+
+	res, err := p.provider.Exec(ctx, sandboxID, cmd)
+
+	p.mu.Lock()
+	if inst, ok := p.active[sandboxID]; ok {
+		inst.LastUsedAt = time.Now()
+	}
+	p.mu.Unlock()
+	return res, err
 }
 
 // Hibernate destroys the compute sandbox while leaving the mounted workspace storage intact.
 func (p *WarmPool) Hibernate(ctx context.Context, sandboxID string) error {
 	p.mu.Lock()
+	if _, existed := p.active[sandboxID]; !existed {
+		p.mu.Unlock()
+		return nil
+	}
 	delete(p.active, sandboxID)
 	p.hibernations++
 	p.mu.Unlock()
@@ -156,6 +232,11 @@ func (p *WarmPool) Stats() PoolStats {
 }
 
 func (p *WarmPool) Close(ctx context.Context) {
+	p.stopOnce.Do(func() {
+		close(p.stopCh)
+	})
+	p.wg.Wait()
+
 	p.mu.Lock()
 	p.closed = true
 	toDestroy := make([]*SandboxInstance, 0, len(p.warm)+len(p.active))

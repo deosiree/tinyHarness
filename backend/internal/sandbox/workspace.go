@@ -373,6 +373,15 @@ func (m *GitWorkspaceManager) runGitBytes(ctx context.Context, p *WorkspacePaths
 	return stdout.Bytes(), nil
 }
 
+// ResolveWorkspaceSubdir resolves a relative subdirectory inside workDir and rejects traversal.
+func ResolveWorkspaceSubdir(workDir, relPath string) (string, error) {
+	trimmed := strings.TrimSpace(relPath)
+	if trimmed == "" || trimmed == "." {
+		return filepath.Abs(workDir)
+	}
+	return safeResolve(workDir, trimmed)
+}
+
 func safeResolve(workDir, relPath string) (string, error) {
 	if relPath == "" {
 		return "", ErrPathTraversal

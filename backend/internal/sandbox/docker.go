@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -95,8 +96,13 @@ func (d *DockerProvider) BuildRunArgs(sandboxID string, cmd ExecCommand) ([]stri
 			"-e", "HTTPS_PROXY="+di.spec.ProxyURL,
 		)
 	}
-	for k, v := range di.spec.Env {
-		args = append(args, "-e", fmt.Sprintf("%s=%s", k, v))
+	keys := make([]string, 0, len(di.spec.Env))
+	for k := range di.spec.Env {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		args = append(args, "-e", fmt.Sprintf("%s=%s", k, di.spec.Env[k]))
 	}
 	args = append(args, di.spec.Image, "sh", "-c", cmd.Command)
 	return args, nil
