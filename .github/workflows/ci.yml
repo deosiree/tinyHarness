@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main, feat/**]
+  pull_request:
+    branches: [main, feat/**]
+
+jobs:
+  backend:
+    name: Go Test (-race) & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: backend/go.sum
+      - name: Run race-checked tests
+        run: go test -v -race -count=1 ./...
+      - name: Build server and eval binaries
+        run: |
+          go build ./cmd/server
+          go build ./cmd/eval
+      - name: Run reproducible ablation benchmark
+        run: go run ./cmd/eval
+
+  frontend:
+    name: React Vitest & TypeScript Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Run Vitest suite
+        run: pnpm test
+      - name: Typecheck & Production Build
+        run: pnpm build

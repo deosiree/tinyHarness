@@ -373,6 +373,15 @@ func (m *GitWorkspaceManager) runGitBytes(ctx context.Context, p *WorkspacePaths
 	return stdout.Bytes(), nil
 }
 
+// ResolveWorkspaceSubdir resolves a relative subdirectory inside workDir and rejects traversal.
+func ResolveWorkspaceSubdir(workDir, relPath string) (string, error) {
+	trimmed := strings.TrimSpace(relPath)
+	if trimmed == "" || trimmed == "." {
+		return filepath.Abs(workDir)
+	}
+	return safeResolve(workDir, trimmed)
+}
+
 func safeResolve(workDir, relPath string) (string, error) {
 	if relPath == "" {
 		return "", ErrPathTraversal
@@ -393,7 +402,47 @@ func safeResolve(workDir, relPath string) (string, error) {
 	if absTarget != absWork && !strings.HasPrefix(absTarget, absWork+string(filepath.Separator)) {
 		return "", ErrPathTraversal
 	}
-	return absTarget, nil
+
+	// Resolve real symlinks for workDir and the nearest existing ancestor of absTarget
+	// so `ln -s /etc/passwd leak.txt` or `ln -s /outside dir` cannot escape the workspace.
+	realWork, err := filepath.EvalSymlinks(absWork)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return absTarget, nil
+		}
+		return "", err
+	}
+	realTarget, err := evalSymlinksWithMissingTail(absTarget)
+	if err != nil {
+		return "", err
+	}
+	if realTarget != realWork && !strings.HasPrefix(realTarget, realWork+string(filepath.Separator)) {
+		return "", ErrPathTraversal
+	}
+	return realTarget, nil
+}
+
+func evalSymlinksWithMissingTail(absPath string) (string, error) {
+	cur := absPath
+	var tail []string
+	for {
+		realPath, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				realPath = filepath.Join(realPath, tail[i])
+			}
+			return realPath, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func unpackTar(data []byte, dstDir string) error {

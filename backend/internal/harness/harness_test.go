@@ -216,3 +216,147 @@ func TestRunner_ApprovalSuspendAndResume(t *testing.T) {
 		t.Fatalf("expected session completed after rejection resume, got %s", resumed.Status)
 	}
 }
+
+type strictProtocolLLM struct {
+	turns   []llm.Response
+	idx     int
+	seenReq []llm.Request
+	t       *testing.T
+}
+
+func (s *strictProtocolLLM) Complete(_ context.Context, req llm.Request) (*llm.Response, error) {
+	s.seenReq = append(s.seenReq, req)
+	// Enforce strict OpenAI chat-completions protocol on every turn:
+	// 1. No orphaned leading role="tool" message.
+	// 2. Every role="tool" message MUST match an explicit tool_call_id from the immediately preceding assistant tool_calls.
+	expectedToolIDs := map[string]bool{}
+	for i, m := range req.Messages {
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			expectedToolIDs = map[string]bool{}
+			for _, tc := range m.ToolCalls {
+				expectedToolIDs[tc.ID] = true
+			}
+		} else if m.Role == "tool" {
+			if i == 0 || !expectedToolIDs[m.ToolCallID] {
+				s.t.Errorf("turn %d msg[%d] violates OpenAI tool_call_id contract: got %q, expected one of %v",
+					s.idx, i, m.ToolCallID, expectedToolIDs)
+			}
+		} else {
+			expectedToolIDs = map[string]bool{}
+		}
+	}
+	r := s.turns[s.idx]
+	s.idx++
+	return &r, nil
+}
+
+func TestRunner_StrictOpenAIToolCallIDAndCompactionFidelity(t *testing.T) {
+	ctx := context.Background()
+	bigLog := strings.Repeat("verbose diagnostic line 0123456789\n", 40)
+	strict := &strictProtocolLLM{
+		t: t,
+		turns: []llm.Response{
+			{ToolCalls: []llm.ToolCall{{ID: "call_openai_001", Name: "run_shell", Args: map[string]any{"cmd": "printf '" + bigLog + "'"}}}},
+			{ToolCalls: []llm.ToolCall{{ID: "call_openai_002", Name: "run_shell", Args: map[string]any{"cmd": "printf '" + bigLog + "'"}}}},
+			{ToolCalls: []llm.ToolCall{{ID: "call_openai_003", Name: "write_file", Args: map[string]any{"path": "ok.txt", "content": "ok\n"}}}},
+			{FinalText: "All verified with strict tool_call_id and compaction."},
+		},
+	}
+
+	runner, _, _, _ := setupHarnessTestEnv(t, strict)
+	flags := model.DefaultHarnessFlags()
+	flags.MaxContextTok = 350 // Force compaction between turns
+
+	sess, err := runner.StartSession(ctx, harness.StartSessionRequest{
+		Title:        "Strict OpenAI Protocol + Compaction",
+		Prompt:       "Run diagnostics and write ok.txt",
+		Model:        "gpt-strict-mock",
+		Flags:        flags,
+		InitialFiles: map[string]string{"ok.txt": "init\n"},
+	})
+	if err != nil || sess.Status != model.SessionStatusCompleted {
+		t.Fatalf("session failed: status=%s err=%v", sess.Status, err)
+	}
+	if len(strict.seenReq) < 4 {
+		t.Fatalf("expected 4 LLM turns, got %d", len(strict.seenReq))
+	}
+	// On the final turn after compaction, messages must include BOTH the compacted summary AND recent messages (not just 1 message).
+	lastMsgs := strict.seenReq[len(strict.seenReq)-1].Messages
+	if len(lastMsgs) < 3 {
+		t.Fatalf("expected compacted history to preserve recent messages alongside summary, got len=%d msgs=%+v", len(lastMsgs), lastMsgs)
+	}
+}
+
+type blockingLLM struct {
+	started chan struct{}
+}
+
+func (b *blockingLLM) Complete(ctx context.Context, _ llm.Request) (*llm.Response, error) {
+	select {
+	case <-b.started:
+	default:
+		close(b.started)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRunner_AsyncCancelAndClosedLoopPolicyMemory(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Living System Time Law (Interruptibility): StartSessionAsync + CancelSession stops cleanly.
+	bLLM := &blockingLLM{started: make(chan struct{})}
+	runnerCancel, stCancel, _, _ := setupHarnessTestEnv(t, bLLM)
+	asyncSess, err := runnerCancel.StartSessionAsync(ctx, harness.StartSessionRequest{
+		Title:  "Long Running Task",
+		Prompt: "Analyze large codebase",
+		Model:  "slow-mock",
+		Flags:  model.DefaultHarnessFlags(),
+	})
+	if err != nil || asyncSess.Status != model.SessionStatusRunning {
+		t.Fatalf("expected running async session, got %+v err=%v", asyncSess, err)
+	}
+	<-bLLM.started
+
+	cancelled, err := runnerCancel.CancelSession(ctx, asyncSess.ID)
+	if err != nil || cancelled.Status != model.SessionStatusCancelled {
+		t.Fatalf("expected cancelled status, got %+v err=%v", cancelled, err)
+	}
+	persisted, _ := stCancel.GetSession(ctx, asyncSess.ID)
+	if persisted.Status != model.SessionStatusCancelled {
+		t.Fatalf("expected persisted cancelled status, got %s", persisted.Status)
+	}
+
+	// 2. Living System Invariants 2 & 7: Approval carries human ContextSummary,
+	// and resolving with rememberRule=true changes future policy decisions (closed loop!).
+	scripted := llm.NewScriptedProvider([]llm.Response{
+		{ToolCalls: []llm.ToolCall{{ID: "c1", Name: "run_shell", Args: map[string]any{"cmd": "git push origin main"}}}},
+		// Second attempt of the same command MUST now be auto-denied without waiting for human again!
+		{ToolCalls: []llm.ToolCall{{ID: "c2", Name: "run_shell", Args: map[string]any{"cmd": "git push origin main"}}}},
+		{FinalText: "Understood, stopped trying git push."},
+	})
+	runnerLoop, stLoop, _, _ := setupHarnessTestEnv(t, scripted)
+	sess, err := runnerLoop.StartSession(ctx, harness.StartSessionRequest{
+		Title:  "Closed Loop Approval",
+		Prompt: "Push changes to remote",
+		Model:  "scripted-mock",
+		Flags:  model.DefaultHarnessFlags(),
+	})
+	if err != nil || sess.Status != model.SessionStatusWaitingApproval {
+		t.Fatalf("expected waiting_approval, got %+v err=%v", sess, err)
+	}
+	aps, _ := stLoop.ListApprovalsBySession(ctx, sess.ID)
+	if len(aps) != 1 || aps[0].ContextSummary == "" {
+		t.Fatalf("expected approval with non-empty human handoff ContextSummary, got %+v", aps)
+	}
+
+	// Reject AND remember rule -> next turn's identical git push is auto-denied without re-prompting!
+	resumed, err := runnerLoop.ResolveApprovalWithOptions(ctx, aps[0].ID, false, "never push in this session", true)
+	if err != nil || resumed.Status != model.SessionStatusCompleted {
+		t.Fatalf("expected session to complete cleanly after remembered deny rule, got status=%s err=%v", resumed.Status, err)
+	}
+	apsAfter, _ := stLoop.ListApprovalsBySession(ctx, sess.ID)
+	if len(apsAfter) != 1 {
+		t.Fatalf("expected closed-loop rule to auto-deny 2nd push without creating a 2nd approval, got %d approvals", len(apsAfter))
+	}
+}

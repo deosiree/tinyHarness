@@ -156,3 +156,54 @@ func TestSQLiteStore_ApprovalAndEvalRunAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 10 concurrent steps, got %d err=%v", len(cSteps), err)
 	}
 }
+
+func TestSQLiteStore_RecoverOrphanedStateAndUniqueSeq(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.NewSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLite: %v", err)
+	}
+	defer st.Close()
+
+	// Seed an orphaned running session and an active workspace from a simulated crash.
+	_ = st.CreateWorkspace(ctx, &model.Workspace{
+		ID:              "ws-orphan",
+		Name:            "orphan",
+		HostPath:        "/tmp/ws-orphan",
+		SnapshotDir:     "/tmp/ws-orphan.git",
+		ActiveSandboxID: "sbx-dead-1",
+		Status:          model.WorkspaceStatusActive,
+		LastActiveAt:    time.Now(),
+	})
+	_ = st.CreateSession(ctx, &model.Session{
+		ID:          "sess-orphan",
+		Title:       "Crashed Mid-Run",
+		WorkspaceID: "ws-orphan",
+		Model:       "mock",
+		Status:      model.SessionStatusRunning,
+	})
+
+	recSess, recWS, err := st.RecoverOrphanedState(ctx)
+	if err != nil {
+		t.Fatalf("RecoverOrphanedState failed: %v", err)
+	}
+	if recSess != 1 || recWS != 1 {
+		t.Fatalf("expected 1 recovered session and 1 workspace, got sess=%d ws=%d", recSess, recWS)
+	}
+	gotSess, _ := st.GetSession(ctx, "sess-orphan")
+	if gotSess.Status != model.SessionStatusFailed || gotSess.ErrorMessage == "" {
+		t.Fatalf("expected orphaned session marked failed with recovery hint, got %+v", gotSess)
+	}
+	gotWS, _ := st.GetWorkspace(ctx, "ws-orphan")
+	if gotWS.Status != model.WorkspaceStatusHibernated || gotWS.ActiveSandboxID != "" {
+		t.Fatalf("expected orphaned workspace reset to hibernated with empty sandbox ID, got %+v", gotWS)
+	}
+
+	// Duplicate (session_id, seq) must be rejected by DB unique constraint.
+	if err := st.CreateStep(ctx, &model.Step{ID: "u-1", SessionID: "s-uniq", Seq: 1, Kind: model.StepKindUser}); err != nil {
+		t.Fatalf("first CreateStep failed: %v", err)
+	}
+	if err := st.CreateStep(ctx, &model.Step{ID: "u-2", SessionID: "s-uniq", Seq: 1, Kind: model.StepKindLLM}); err == nil {
+		t.Fatalf("expected duplicate (session_id, seq) insert to fail unique constraint")
+	}
+}

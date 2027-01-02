@@ -128,3 +128,41 @@ func TestGitWorkspaceManager_ForkIsolationAndPathTraversalGuard(t *testing.T) {
 		t.Fatalf("expected path traversal read to fail")
 	}
 }
+
+func TestGitWorkspaceManager_SymlinkEscapeBlocked(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	outsideFile := filepath.Join(t.TempDir(), "host-secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("TOP_SECRET_HOST_DATA"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+
+	wm, err := sandbox.NewGitWorkspaceManager(root)
+	if err != nil {
+		t.Fatalf("NewGitWorkspaceManager: %v", err)
+	}
+	paths, err := wm.Init(ctx, "ws-sym", map[string]string{"ok.txt": "safe\n"})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	// Simulate an attacker inside sandbox creating a symlink to a host file.
+	if err := os.Symlink(outsideFile, filepath.Join(paths.WorkDir, "leak.txt")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := wm.ReadFile(ctx, "ws-sym", "leak.txt"); err == nil {
+		t.Fatalf("expected symlink escape read to be blocked")
+	}
+	if err := wm.WriteFile(ctx, "ws-sym", "leak.txt", "overwrite-host"); err == nil {
+		t.Fatalf("expected symlink escape write to be blocked")
+	}
+
+	// Also block symlinked directory traversal in ResolveWorkspaceSubdir.
+	outsideDir := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(paths.WorkDir, "escape-dir")); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	if _, err := sandbox.ResolveWorkspaceSubdir(paths.WorkDir, "escape-dir"); err == nil {
+		t.Fatalf("expected symlinked subdir escape to be blocked")
+	}
+}

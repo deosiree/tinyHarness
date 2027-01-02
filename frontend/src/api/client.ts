@@ -1,4 +1,13 @@
-import type { ApiEnvelope, Approval, EvalRun, HarnessFlags, PoolStats, Session, Step } from './types';
+import type {
+  ApiEnvelope,
+  Approval,
+  EvalRun,
+  HarnessFlags,
+  PoolStats,
+  Session,
+  Step,
+  SystemStatus,
+} from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -14,6 +23,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getSystemStatus: () => request<SystemStatus>('/api/system/status'),
   listSessions: () => request<Session[]>('/api/sessions'),
   createSession: (payload: {
     title: string;
@@ -21,7 +31,13 @@ export const api = {
     model?: string;
     flags?: HarnessFlags;
     initial_files?: Record<string, string>;
-  }) => request<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(payload) }),
+  }) =>
+    request<Session>('/api/sessions?async=true', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cancelSession: (sessionId: string) =>
+    request<Session>(`/api/sessions/${sessionId}/cancel`, { method: 'POST' }),
   listSteps: (sessionId: string) => request<Step[]>(`/api/sessions/${sessionId}/steps`),
   forkSession: (sessionId: string, stepId: string, newPrompt: string) =>
     request<Session>(`/api/sessions/${sessionId}/fork`, {
@@ -29,10 +45,10 @@ export const api = {
       body: JSON.stringify({ step_id: stepId, new_prompt: newPrompt }),
     }),
   listPendingApprovals: () => request<Approval[]>('/api/approvals/pending'),
-  resolveApproval: (approvalId: string, approve: boolean, comment = '') =>
+  resolveApproval: (approvalId: string, approve: boolean, comment = '', rememberRule = false) =>
     request<Session>(`/api/approvals/${approvalId}/resolve`, {
       method: 'POST',
-      body: JSON.stringify({ approve, comment }),
+      body: JSON.stringify({ approve, comment, remember_rule: rememberRule }),
     }),
   getPoolStats: () => request<PoolStats>('/api/pool/stats'),
   listEvals: () => request<EvalRun[]>('/api/evals'),

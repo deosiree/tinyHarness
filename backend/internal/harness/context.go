@@ -10,10 +10,11 @@ import (
 )
 
 type CompactionResult struct {
-	BeforeTokens    int    `json:"before_tokens"`
-	AfterTokens     int    `json:"after_tokens"`
-	DroppedMessages int    `json:"dropped_messages"`
-	Summary         string `json:"summary"`
+	BeforeTokens    int           `json:"before_tokens"`
+	AfterTokens     int           `json:"after_tokens"`
+	DroppedMessages int           `json:"dropped_messages"`
+	Summary         string        `json:"summary"`
+	KeptMessages    []llm.Message `json:"kept_messages,omitempty"`
 }
 
 type ContextManager interface {
@@ -68,8 +69,19 @@ func (c *DefaultContextManager) Compact(messages []llm.Message, keepRecent int) 
 
 	before := c.Estimate("", nil, messages).History
 	dropCount := len(messages) - keepRecent
+
+	// Never split in the middle of an assistant(tool_calls) -> tool group;
+	// advance past leading tool messages so kept recent history never starts with an orphaned tool reply.
+	for dropCount < len(messages) && messages[dropCount].Role == "tool" {
+		dropCount++
+	}
+	if dropCount <= 0 {
+		return messages, CompactionResult{}
+	}
+
 	toSummarize := messages[:dropCount]
-	recent := messages[dropCount:]
+	recent := make([]llm.Message, len(messages[dropCount:]))
+	copy(recent, messages[dropCount:])
 
 	var highlights []string
 	for i, m := range toSummarize {
@@ -105,5 +117,6 @@ func (c *DefaultContextManager) Compact(messages []llm.Message, keepRecent int) 
 		AfterTokens:     after,
 		DroppedMessages: dropCount,
 		Summary:         summaryText,
+		KeptMessages:    recent,
 	}
 }

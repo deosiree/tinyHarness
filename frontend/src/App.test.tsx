@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { WorkbenchView } from './pages/workbench/WorkbenchView';
-import type { Approval, EvalRun, PoolStats, Session, Step } from './api/types';
+import type { Approval, EvalRun, PoolStats, Session, Step, SystemStatus } from './api/types';
 
 const mockSessions: Session[] = [
   {
@@ -61,6 +61,7 @@ const mockApprovals: Approval[] = [
     tool_name: 'run_shell',
     args_json: '{"cmd":"git push origin main"}',
     reason: '[git-remote-mutation] remote git mutation requires human approval',
+    context_summary: 'Task: Fix math.go bug | Recent #2 write_file (snap=snap-fix1)',
     status: 'pending',
   },
 ];
@@ -102,10 +103,22 @@ const mockPool: PoolStats = {
   Hibernations: 7,
 };
 
-describe('WorkbenchView TDD (Issue #5)', () => {
-  it('renders session lineage, step diff, token breakdown, approval gate, and triggers Time-Travel fork', () => {
+const mockSystemStatus: SystemStatus = {
+  sandbox_driver: 'local',
+  security_warning: 'LocalProvider has no OS container isolation.',
+  llm_mode: 'demo',
+  allowed_hosts: ['api.github.com'],
+  idle_ttl_sec: 600,
+  auth_enabled: false,
+  egress_metrics: { allowed: 3, blocked: 2, injected: 1 },
+  pool_stats: mockPool,
+};
+
+describe('WorkbenchView TDD (Issue #5 & #9)', () => {
+  it('renders system status warning, egress metrics, session lineage, diff, handoff context, cancel, and closed-loop approval', () => {
     const onFork = vi.fn();
     const onResolveApproval = vi.fn();
+    const onCancelSession = vi.fn();
     const onRunEval = vi.fn();
     const onCreateSession = vi.fn();
 
@@ -118,7 +131,9 @@ describe('WorkbenchView TDD (Issue #5)', () => {
         pendingApprovals={mockApprovals}
         evalRuns={mockEvals}
         poolStats={mockPool}
+        systemStatus={mockSystemStatus}
         onCreateSession={onCreateSession}
+        onCancelSession={onCancelSession}
         onForkStep={onFork}
         onResolveApproval={onResolveApproval}
         onRunEval={onRunEval}
@@ -126,24 +141,31 @@ describe('WorkbenchView TDD (Issue #5)', () => {
       />
     );
 
-    // 1. Shows brand & session lineage
+    // 1. Shows brand, local driver security warning, and Egress metrics
     expect(screen.getByText(/tinyHarness/i)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/LocalProvider/i);
+    expect(screen.getByText(/Egress:/i)).toBeInTheDocument();
+
+    // 2. Shows session lineage & unified diff
     expect(screen.getByText('Fix math.go bug')).toBeInTheDocument();
     expect(screen.getByText(/fork #2/i)).toBeInTheDocument();
-
-    // 2. Shows unified diff for snapshotted tool step
     expect(screen.getByText(/\+func add\(a, b int\) int \{ return a \+ b \}/)).toBeInTheDocument();
 
-    // 3. Triggers Time-Travel Fork from step-2
+    // 3. Triggers Interrupt (Cancel) button obeying Time Law
+    fireEvent.click(screen.getByRole('button', { name: /中断运行/i }));
+    expect(onCancelSession).toHaveBeenCalledWith('sess-root');
+
+    // 4. Triggers Time-Travel Fork from step-2
     const forkButtons = screen.getAllByRole('button', { name: /Fork/i });
     fireEvent.click(forkButtons[forkButtons.length - 1]);
     expect(onFork).toHaveBeenCalledWith('sess-root', 'step-2');
 
-    // 4. Triggers Human-in-the-loop Approval decision
+    // 5. Shows AI->Human handoff context and triggers closed-loop Approval decision (rememberRule=true)
+    expect(screen.getByText(/Recent #2 write_file/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /拒绝/i }));
-    expect(onResolveApproval).toHaveBeenCalledWith('ap-1', false);
+    expect(onResolveApproval).toHaveBeenCalledWith('ap-1', false, true);
 
-    // 5. Displays ablation benchmark comparison & triggers Run Eval
+    // 6. Displays ablation benchmark comparison & triggers Run Eval
     expect(screen.getByText('baseline-bare')).toBeInTheDocument();
     expect(screen.getByText('harness-full')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /运行消融评测/i }));

@@ -102,3 +102,56 @@ func TestControlPlaneAPI_SessionLifecycleAndForkEndpoint(t *testing.T) {
 		t.Fatalf("GET /api/pool/stats failed: %d %s", wStats.Code, wStats.Body.String())
 	}
 }
+
+func TestControlPlaneAPI_SystemStatusAndBearerAuth(t *testing.T) {
+	proxy := gateway.NewEgressProxy(gateway.EgressProxyConfig{
+		AllowedHosts: []string{"api.github.com"},
+	})
+	router := handler.NewRouter(handler.Dependencies{
+		EgressProxy: proxy,
+		APIToken:    "secret-control-token",
+		SystemInfo: handler.SystemInfo{
+			SandboxDriver: "local",
+			LLMMode:       "demo",
+			AllowedHosts:  []string{"api.github.com"},
+			IdleTTLSec:    600,
+		},
+	})
+
+	// 1. /api/health stays accessible without auth.
+	wHealth := httptest.NewRecorder()
+	router.ServeHTTP(wHealth, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if wHealth.Code != http.StatusOK {
+		t.Fatalf("health should be 200 without auth, got %d", wHealth.Code)
+	}
+
+	// 2. /api/system/status without Bearer token -> 401.
+	wUnauth := httptest.NewRecorder()
+	router.ServeHTTP(wUnauth, httptest.NewRequest(http.MethodGet, "/api/system/status", nil))
+	if wUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", wUnauth.Code)
+	}
+
+	// 3. /api/system/status with Bearer token -> 200 + local driver security warning + egress metrics.
+	wAuth := httptest.NewRecorder()
+	reqAuth := httptest.NewRequest(http.MethodGet, "/api/system/status", nil)
+	reqAuth.Header.Set("Authorization", "Bearer secret-control-token")
+	router.ServeHTTP(wAuth, reqAuth)
+	if wAuth.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid Bearer token, got %d body=%s", wAuth.Code, wAuth.Body.String())
+	}
+	var statusResp struct {
+		Code int `json:"code"`
+		Data struct {
+			SandboxDriver   string `json:"sandbox_driver"`
+			SecurityWarning string `json:"security_warning"`
+			IdleTTLSec      int    `json:"idle_ttl_sec"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(wAuth.Body.Bytes(), &statusResp); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if statusResp.Data.SandboxDriver != "local" || statusResp.Data.SecurityWarning == "" || statusResp.Data.IdleTTLSec != 600 {
+		t.Fatalf("unexpected system status payload: %+v", statusResp.Data)
+	}
+}

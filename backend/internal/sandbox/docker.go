@@ -1,11 +1,13 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os/exec"
+	"path"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -70,6 +72,50 @@ func (d *DockerProvider) AttachWorkspace(_ context.Context, sandboxID, workspace
 	return nil
 }
 
+func (d *DockerProvider) BuildRunArgs(sandboxID string, cmd ExecCommand) ([]string, error) {
+	d.mu.RLock()
+	di, ok := d.instances[sandboxID]
+	d.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("docker sandbox %s not found", sandboxID)
+	}
+
+	containerWorkDir := "/workspace"
+	if cmd.WorkDir != "" && di.inst.WorkDir != "" {
+		if rel, err := filepath.Rel(di.inst.WorkDir, cmd.WorkDir); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			containerWorkDir = path.Join("/workspace", filepath.ToSlash(rel))
+		}
+	}
+
+	args := []string{
+		"run", "--rm",
+		"--memory", di.spec.MemoryLimit,
+		"--cpus", di.spec.CPULimit,
+		"--pids-limit", "128",
+		"-w", containerWorkDir,
+		"-v", fmt.Sprintf("%s:/workspace:rw", di.inst.WorkDir),
+	}
+	// Default: completely air-gapped unless explicit egress proxy is provided.
+	if di.spec.ProxyURL == "" {
+		args = append(args, "--network", "none")
+	} else {
+		args = append(args,
+			"-e", "HTTP_PROXY="+di.spec.ProxyURL,
+			"-e", "HTTPS_PROXY="+di.spec.ProxyURL,
+		)
+	}
+	keys := make([]string, 0, len(di.spec.Env))
+	for k := range di.spec.Env {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		args = append(args, "-e", fmt.Sprintf("%s=%s", k, di.spec.Env[k]))
+	}
+	args = append(args, di.spec.Image, "sh", "-c", cmd.Command)
+	return args, nil
+}
+
 func (d *DockerProvider) Exec(ctx context.Context, sandboxID string, cmd ExecCommand) (*ExecResult, error) {
 	d.mu.RLock()
 	di, ok := d.instances[sandboxID]
@@ -88,35 +134,19 @@ func (d *DockerProvider) Exec(ctx context.Context, sandboxID string, cmd ExecCom
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	args := []string{
-		"run", "--rm",
-		"--memory", di.spec.MemoryLimit,
-		"--cpus", di.spec.CPULimit,
-		"--pids-limit", "128",
-		"-w", "/workspace",
-		"-v", fmt.Sprintf("%s:/workspace:rw", di.inst.WorkDir),
+	args, err := d.BuildRunArgs(sandboxID, cmd)
+	if err != nil {
+		return nil, err
 	}
-	// Default: completely air-gapped unless explicit egress proxy is provided.
-	if di.spec.ProxyURL == "" {
-		args = append(args, "--network", "none")
-	} else {
-		args = append(args,
-			"-e", "HTTP_PROXY="+di.spec.ProxyURL,
-			"-e", "HTTPS_PROXY="+di.spec.ProxyURL,
-		)
-	}
-	for k, v := range di.spec.Env {
-		args = append(args, "-e", fmt.Sprintf("%s=%s", k, v))
-	}
-	args = append(args, di.spec.Image, "sh", "-c", cmd.Command)
 
 	start := time.Now()
 	proc := exec.CommandContext(execCtx, "docker", args...)
-	var stdout, stderr bytes.Buffer
-	proc.Stdout = &stdout
-	proc.Stderr = &stderr
+	stdout := newLimitedBuffer(DefaultMaxOutputBytes)
+	stderr := newLimitedBuffer(DefaultMaxOutputBytes)
+	proc.Stdout = stdout
+	proc.Stderr = stderr
 
-	err := proc.Run()
+	err = proc.Run()
 	dur := time.Since(start).Milliseconds()
 
 	exitCode := 0

@@ -42,6 +42,9 @@ type Store interface {
 
 	CreateEvalRun(ctx context.Context, ev *model.EvalRun) error
 	ListEvalRuns(ctx context.Context) ([]model.EvalRun, error)
+
+	// RecoverOrphanedState reconciles persistent DB status after a process restart.
+	RecoverOrphanedState(ctx context.Context) (recoveredSessions int64, recoveredWorkspaces int64, err error)
 }
 
 type SQLiteStore struct {
@@ -260,4 +263,30 @@ func (s *SQLiteStore) ListEvalRuns(ctx context.Context) ([]model.EvalRun, error)
 		return nil, err
 	}
 	return list, nil
+}
+
+func (s *SQLiteStore) RecoverOrphanedState(ctx context.Context) (int64, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sessRes := s.db.WithContext(ctx).Model(&model.Session{}).
+		Where("status = ?", model.SessionStatusRunning).
+		Updates(map[string]any{
+			"status":        model.SessionStatusFailed,
+			"error_message": "interrupted by server restart — fork from last step to resume",
+		})
+	if sessRes.Error != nil {
+		return 0, 0, sessRes.Error
+	}
+
+	wsRes := s.db.WithContext(ctx).Model(&model.Workspace{}).
+		Where("status = ?", model.WorkspaceStatusActive).
+		Updates(map[string]any{
+			"status":            model.WorkspaceStatusHibernated,
+			"active_sandbox_id": "",
+		})
+	if wsRes.Error != nil {
+		return sessRes.RowsAffected, 0, wsRes.Error
+	}
+	return sessRes.RowsAffected, wsRes.RowsAffected, nil
 }
