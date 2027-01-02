@@ -67,4 +67,16 @@ func TestDockerProvider_BuildRunArgs_AirGapAndResourceIsolation(t *testing.T) {
 	if !strings.Contains(strings.Join(proxyArgs, " "), "HTTP_PROXY=http://127.0.0.1:8081") {
 		t.Fatalf("expected HTTP_PROXY env var in args: %v", proxyArgs)
 	}
+
+	// 3. Subdirectory WorkDir must map to -w /workspace/sub inside container.
+	subArgs, err := dp.BuildRunArgs(inst.ID, sandbox.ExecCommand{
+		Command: "cat info.txt",
+		WorkDir: "/tmp/ws-docker-1/sub/pkg",
+	})
+	if err != nil {
+		t.Fatalf("BuildRunArgs subdir failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(subArgs, " "), "-w /workspace/sub/pkg") {
+		t.Fatalf("expected -w /workspace/sub/pkg in docker args, got: %s", strings.Join(subArgs, " "))
+	}
 }

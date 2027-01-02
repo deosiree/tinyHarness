@@ -190,6 +190,7 @@ func (r *Runner) ResolveApproval(ctx context.Context, approvalID string, approve
 			Seq:        nextSeq,
 			Kind:       model.StepKindTool,
 			ToolName:   ap.ToolName,
+			ToolCallID: ap.ToolCallID,
 			InputJSON:  ap.ArgsJSON,
 			OutputJSON: string(outJSON),
 		})
@@ -203,8 +204,12 @@ func (r *Runner) ResolveApproval(ctx context.Context, approvalID string, approve
 	}
 	defer r.hibernateSandbox(ctx, sess, sbxID)
 
+	callID := ap.ToolCallID
+	if callID == "" {
+		callID = ap.StepID
+	}
 	toolStep := r.runSingleTool(ctx, sess, sbxID, nextSeq, llm.ToolCall{
-		ID:   ap.StepID,
+		ID:   callID,
 		Name: ap.ToolName,
 		Args: args,
 	})
@@ -414,6 +419,7 @@ func (r *Runner) executeLoop(ctx context.Context, sess *model.Session) (*model.S
 						Seq:        seq,
 						Kind:       model.StepKindTool,
 						ToolName:   tc.Name,
+						ToolCallID: tc.ID,
 						InputJSON:  string(inJSON),
 						OutputJSON: string(denyOut),
 					})
@@ -423,13 +429,14 @@ func (r *Runner) executeLoop(ctx context.Context, sess *model.Session) (*model.S
 					argsBytes, _ := json.Marshal(tc.Args)
 					apStepID := "step-" + uuid.NewString()[:8]
 					ap := &model.Approval{
-						ID:        "ap-" + uuid.NewString()[:8],
-						SessionID: sess.ID,
-						StepID:    apStepID,
-						ToolName:  tc.Name,
-						ArgsJSON:  string(argsBytes),
-						Reason:    reason,
-						Status:    model.ApprovalStatusPending,
+						ID:         "ap-" + uuid.NewString()[:8],
+						SessionID:  sess.ID,
+						StepID:     apStepID,
+						ToolName:   tc.Name,
+						ToolCallID: tc.ID,
+						ArgsJSON:   string(argsBytes),
+						Reason:     reason,
+						Status:     model.ApprovalStatusPending,
 					}
 					if err := r.deps.Store.CreateApproval(ctx, ap); err != nil {
 						return r.failSession(ctx, sess, err)
@@ -441,6 +448,7 @@ func (r *Runner) executeLoop(ctx context.Context, sess *model.Session) (*model.S
 						Seq:        seq,
 						Kind:       model.StepKindApproval,
 						ToolName:   tc.Name,
+						ToolCallID: tc.ID,
 						InputJSON:  string(argsBytes),
 						OutputJSON: string(apOut),
 					})
@@ -535,6 +543,7 @@ func (r *Runner) runSingleTool(ctx context.Context, sess *model.Session, sbxID s
 		Seq:        seq,
 		Kind:       model.StepKindTool,
 		ToolName:   tc.Name,
+		ToolCallID: tc.ID,
 		InputJSON:  string(inJSON),
 		OutputJSON: string(outJSON),
 		SnapshotID: snapID,
@@ -564,9 +573,9 @@ func (r *Runner) attachSandbox(ctx context.Context, sess *model.Session) (string
 		Type:      "sandbox_attached",
 		SessionID: sess.ID,
 		Payload: map[string]any{
-			"sandbox_id":       inst.ID,
-			"from_warm_pool":   meta.FromWarmPool,
-			"acquire_ms":       meta.AcquireDuration.Milliseconds(),
+			"sandbox_id":     inst.ID,
+			"from_warm_pool": meta.FromWarmPool,
+			"acquire_ms":     meta.AcquireDuration.Milliseconds(),
 		},
 	})
 	return inst.ID, nil
@@ -630,16 +639,23 @@ func rebuildMessages(steps []model.Step) []llm.Message {
 				ToolCalls: resp.ToolCalls,
 			})
 		case model.StepKindTool:
+			callID := st.ToolCallID
+			if callID == "" {
+				callID = st.ID
+			}
 			msgs = append(msgs, llm.Message{
 				Role:       "tool",
-				ToolCallID: st.ID,
+				ToolCallID: callID,
 				Content:    st.OutputJSON,
 			})
 		case model.StepKindCompaction:
 			var c CompactionResult
 			_ = json.Unmarshal([]byte(st.OutputJSON), &c)
-			// Replace earlier history with compacted summary when rebuilding after a compaction step.
-			msgs = []llm.Message{{Role: "user", Content: c.Summary}}
+			// Restore compacted summary plus the preserved recent messages cleanly.
+			rebuilt := make([]llm.Message, 0, 1+len(c.KeptMessages))
+			rebuilt = append(rebuilt, llm.Message{Role: "user", Content: c.Summary})
+			rebuilt = append(rebuilt, c.KeptMessages...)
+			msgs = rebuilt
 		}
 	}
 	return msgs

@@ -216,3 +216,73 @@ func TestRunner_ApprovalSuspendAndResume(t *testing.T) {
 		t.Fatalf("expected session completed after rejection resume, got %s", resumed.Status)
 	}
 }
+
+type strictProtocolLLM struct {
+	turns   []llm.Response
+	idx     int
+	seenReq []llm.Request
+	t       *testing.T
+}
+
+func (s *strictProtocolLLM) Complete(_ context.Context, req llm.Request) (*llm.Response, error) {
+	s.seenReq = append(s.seenReq, req)
+	// Enforce strict OpenAI chat-completions protocol on every turn:
+	// 1. No orphaned leading role="tool" message.
+	// 2. Every role="tool" message MUST match an explicit tool_call_id from the immediately preceding assistant tool_calls.
+	expectedToolIDs := map[string]bool{}
+	for i, m := range req.Messages {
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			expectedToolIDs = map[string]bool{}
+			for _, tc := range m.ToolCalls {
+				expectedToolIDs[tc.ID] = true
+			}
+		} else if m.Role == "tool" {
+			if i == 0 || !expectedToolIDs[m.ToolCallID] {
+				s.t.Errorf("turn %d msg[%d] violates OpenAI tool_call_id contract: got %q, expected one of %v",
+					s.idx, i, m.ToolCallID, expectedToolIDs)
+			}
+		} else {
+			expectedToolIDs = map[string]bool{}
+		}
+	}
+	r := s.turns[s.idx]
+	s.idx++
+	return &r, nil
+}
+
+func TestRunner_StrictOpenAIToolCallIDAndCompactionFidelity(t *testing.T) {
+	ctx := context.Background()
+	bigLog := strings.Repeat("verbose diagnostic line 0123456789\n", 40)
+	strict := &strictProtocolLLM{
+		t: t,
+		turns: []llm.Response{
+			{ToolCalls: []llm.ToolCall{{ID: "call_openai_001", Name: "run_shell", Args: map[string]any{"cmd": "printf '" + bigLog + "'"}}}},
+			{ToolCalls: []llm.ToolCall{{ID: "call_openai_002", Name: "run_shell", Args: map[string]any{"cmd": "printf '" + bigLog + "'"}}}},
+			{ToolCalls: []llm.ToolCall{{ID: "call_openai_003", Name: "write_file", Args: map[string]any{"path": "ok.txt", "content": "ok\n"}}}},
+			{FinalText: "All verified with strict tool_call_id and compaction."},
+		},
+	}
+
+	runner, _, _, _ := setupHarnessTestEnv(t, strict)
+	flags := model.DefaultHarnessFlags()
+	flags.MaxContextTok = 350 // Force compaction between turns
+
+	sess, err := runner.StartSession(ctx, harness.StartSessionRequest{
+		Title:        "Strict OpenAI Protocol + Compaction",
+		Prompt:       "Run diagnostics and write ok.txt",
+		Model:        "gpt-strict-mock",
+		Flags:        flags,
+		InitialFiles: map[string]string{"ok.txt": "init\n"},
+	})
+	if err != nil || sess.Status != model.SessionStatusCompleted {
+		t.Fatalf("session failed: status=%s err=%v", sess.Status, err)
+	}
+	if len(strict.seenReq) < 4 {
+		t.Fatalf("expected 4 LLM turns, got %d", len(strict.seenReq))
+	}
+	// On the final turn after compaction, messages must include BOTH the compacted summary AND recent messages (not just 1 message).
+	lastMsgs := strict.seenReq[len(strict.seenReq)-1].Messages
+	if len(lastMsgs) < 3 {
+		t.Fatalf("expected compacted history to preserve recent messages alongside summary, got len=%d msgs=%+v", len(lastMsgs), lastMsgs)
+	}
+}

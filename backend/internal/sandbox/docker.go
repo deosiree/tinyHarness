@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -79,12 +81,19 @@ func (d *DockerProvider) BuildRunArgs(sandboxID string, cmd ExecCommand) ([]stri
 		return nil, fmt.Errorf("docker sandbox %s not found", sandboxID)
 	}
 
+	containerWorkDir := "/workspace"
+	if cmd.WorkDir != "" && di.inst.WorkDir != "" {
+		if rel, err := filepath.Rel(di.inst.WorkDir, cmd.WorkDir); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			containerWorkDir = path.Join("/workspace", filepath.ToSlash(rel))
+		}
+	}
+
 	args := []string{
 		"run", "--rm",
 		"--memory", di.spec.MemoryLimit,
 		"--cpus", di.spec.CPULimit,
 		"--pids-limit", "128",
-		"-w", "/workspace",
+		"-w", containerWorkDir,
 		"-v", fmt.Sprintf("%s:/workspace:rw", di.inst.WorkDir),
 	}
 	// Default: completely air-gapped unless explicit egress proxy is provided.

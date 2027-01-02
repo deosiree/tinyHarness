@@ -121,6 +121,7 @@ type Step struct {
 	Seq                int       `gorm:"index;not null" json:"seq"`
 	Kind               StepKind  `gorm:"size:32;not null" json:"kind"`
 	ToolName           string    `gorm:"size:128" json:"tool_name,omitempty"`
+	ToolCallID         string    `gorm:"size:128" json:"tool_call_id,omitempty"`
 	InputJSON          string    `gorm:"type:text" json:"input_json,omitempty"`
 	OutputJSON         string    `gorm:"type:text" json:"output_json,omitempty"`
 	TokenBreakdownJSON string    `gorm:"type:text" json:"token_breakdown_json,omitempty"`
@@ -132,16 +133,17 @@ type Step struct {
 
 // Approval represents a human-in-the-loop gate for high-risk tool calls.
 type Approval struct {
-	ID        string         `gorm:"primaryKey;size:64" json:"id"`
-	SessionID string         `gorm:"size:64;index;not null" json:"session_id"`
-	StepID    string         `gorm:"size:64;index;not null" json:"step_id"`
-	ToolName  string         `gorm:"size:128;not null" json:"tool_name"`
-	ArgsJSON  string         `gorm:"type:text;not null" json:"args_json"`
-	Reason    string         `gorm:"type:text;not null" json:"reason"`
-	Status    ApprovalStatus `gorm:"size:32;not null;default:pending" json:"status"`
-	Comment   string         `gorm:"type:text" json:"comment,omitempty"`
-	CreatedAt time.Time      `json:"created_at"`
-	UpdatedAt time.Time      `json:"updated_at"`
+	ID         string         `gorm:"primaryKey;size:64" json:"id"`
+	SessionID  string         `gorm:"size:64;index;not null" json:"session_id"`
+	StepID     string         `gorm:"size:64;index;not null" json:"step_id"`
+	ToolName   string         `gorm:"size:128;not null" json:"tool_name"`
+	ToolCallID string         `gorm:"size:128" json:"tool_call_id,omitempty"`
+	ArgsJSON   string         `gorm:"type:text;not null" json:"args_json"`
+	Reason     string         `gorm:"type:text;not null" json:"reason"`
+	Status     ApprovalStatus `gorm:"size:32;not null;default:pending" json:"status"`
+	Comment    string         `gorm:"type:text" json:"comment,omitempty"`
+	CreatedAt  time.Time      `json:"created_at"`
+	UpdatedAt  time.Time      `json:"updated_at"`
 }
 
 // EvalRun stores reproducible benchmark & ablation metrics.

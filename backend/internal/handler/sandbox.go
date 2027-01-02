@@ -329,6 +329,18 @@ func registerSandboxRoutes(api *gin.RouterGroup, deps Dependencies) {
 			Fail(c, http.StatusInternalServerError, 500, err.Error())
 			return
 		}
+		if deps.Store != nil {
+			now := time.Now()
+			_ = deps.Store.CreateWorkspace(c.Request.Context(), &model.Workspace{
+				ID:              dstWSID,
+				Name:            dstWSID + " (fork)",
+				HostPath:        forkPaths.WorkDir,
+				SnapshotDir:     forkPaths.SnapshotDir,
+				ActiveSandboxID: forkInst.ID,
+				Status:          model.WorkspaceStatusActive,
+				LastActiveAt:    now,
+			})
+		}
 		OK(c, gin.H{
 			"sandbox_id":           forkInst.ID,
 			"workspace_id":         dstWSID,
