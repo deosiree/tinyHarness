@@ -6,10 +6,20 @@ import {
   GitBranch,
   Layers,
   Play,
+  ShieldAlert,
   ShieldCheck,
+  Square,
   Terminal,
 } from 'lucide-react';
-import type { Approval, EvalRun, PoolStats, Session, Step, TokenBreakdown } from '../../api/types';
+import type {
+  Approval,
+  EvalRun,
+  PoolStats,
+  Session,
+  Step,
+  SystemStatus,
+  TokenBreakdown,
+} from '../../api/types';
 
 export interface WorkbenchViewProps {
   sessions: Session[];
@@ -19,9 +29,11 @@ export interface WorkbenchViewProps {
   pendingApprovals: Approval[];
   evalRuns: EvalRun[];
   poolStats: PoolStats | null;
+  systemStatus?: SystemStatus | null;
   onCreateSession: (title: string, prompt: string) => void;
+  onCancelSession?: (sessionId: string) => void;
   onForkStep: (sessionId: string, stepId: string) => void;
-  onResolveApproval: (approvalId: string, approve: boolean) => void;
+  onResolveApproval: (approvalId: string, approve: boolean, rememberRule?: boolean) => void;
   onRunEval: () => void;
   isBusy: boolean;
 }
@@ -43,7 +55,9 @@ export function WorkbenchView({
   pendingApprovals,
   evalRuns,
   poolStats,
+  systemStatus,
   onCreateSession,
+  onCancelSession,
   onForkStep,
   onResolveApproval,
   onRunEval,
@@ -51,7 +65,9 @@ export function WorkbenchView({
 }: WorkbenchViewProps) {
   const [title, setTitle] = useState('Fix Add() bug in sandbox');
   const [prompt, setPrompt] = useState('Inspect workspace, fix Add() in main.go, and verify');
+  const [rememberRule, setRememberRule] = useState(true);
 
+  const selectedSession = sessions.find((s) => s.id === selectedSessionId) ?? null;
   const latestBreakdown = [...steps]
     .reverse()
     .map((s) => parseTokenBreakdown(s.token_breakdown_json))
@@ -69,7 +85,9 @@ export function WorkbenchView({
         <div className="th-brand">
           <Terminal size={18} />
           <h1>tinyHarness</h1>
-          <span className="th-badge">Go + React Control Plane</span>
+          <span className="th-badge">
+            {systemStatus ? `${systemStatus.sandbox_driver} · ${systemStatus.llm_mode}` : 'Go + React Control Plane'}
+          </span>
         </div>
         <div className="th-pool-bar">
           <span>
@@ -77,11 +95,25 @@ export function WorkbenchView({
           </span>
           <span>Hits: <strong>{poolStats?.WarmHits ?? 0}</strong></span>
           <span>Hibernations: <strong>{poolStats?.Hibernations ?? 0}</strong></span>
+          {systemStatus && (
+            <span>
+              Egress: <strong>{systemStatus.egress_metrics.allowed}</strong> ok /{' '}
+              <strong>{systemStatus.egress_metrics.blocked}</strong> blocked /{' '}
+              <strong>{systemStatus.egress_metrics.injected}</strong> injected
+            </span>
+          )}
         </div>
       </header>
 
+      {systemStatus?.security_warning && (
+        <div className="th-warning-banner" role="alert">
+          <ShieldAlert size={14} />
+          <span>{systemStatus.security_warning}</span>
+        </div>
+      )}
+
       <div className="th-grid">
-        {/* Left Pane: New Session + Session/Branch Lineage + Human Approval Gate */}
+        {/* Left Pane: New Session + Human Approval Gate + Session/Branch Lineage */}
         <aside className="th-panel">
           <section className="th-card">
             <h2 className="th-section-title">
@@ -102,7 +134,7 @@ export function WorkbenchView({
                 placeholder="输入指令（包含 push 可触发审批网关）"
               />
               <button type="submit" className="th-btn-primary" disabled={isBusy}>
-                {isBusy ? '运行中…' : '启动 Agent Harness'}
+                {isBusy ? '提交中…' : '启动 Agent Harness'}
               </button>
             </form>
           </section>
@@ -117,18 +149,29 @@ export function WorkbenchView({
                   <div className="th-mono th-approval-tool">{ap.tool_name}</div>
                   <code className="th-code-inline">{ap.args_json}</code>
                   <p className="th-muted">{ap.reason}</p>
+                  {ap.context_summary && (
+                    <p className="th-handoff-summary">{ap.context_summary}</p>
+                  )}
+                  <label className="th-checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={rememberRule}
+                      onChange={(e) => setRememberRule(e.target.checked)}
+                    />
+                    <span>本会话记住此策略（形成反馈闭环）</span>
+                  </label>
                   <div className="th-btn-row">
                     <button
                       type="button"
                       className="th-btn-approve"
-                      onClick={() => onResolveApproval(ap.id, true)}
+                      onClick={() => onResolveApproval(ap.id, true, rememberRule)}
                     >
                       批准执行
                     </button>
                     <button
                       type="button"
                       className="th-btn-reject"
-                      onClick={() => onResolveApproval(ap.id, false)}
+                      onClick={() => onResolveApproval(ap.id, false, rememberRule)}
                     >
                       拒绝
                     </button>
@@ -166,11 +209,24 @@ export function WorkbenchView({
           </section>
         </aside>
 
-        {/* Center Pane: Execution Trace Timeline + Unified Diff + Time-Travel Fork */}
+        {/* Center Pane: Execution Trace Timeline + Unified Diff + Cancel + Time-Travel Fork */}
         <main className="th-panel th-timeline">
-          <h2 className="th-section-title">
-            <Activity size={14} /> 执行轨迹（Trace Timeline &amp; Snapshot Diff）
-          </h2>
+          <div className="th-eval-head">
+            <h2 className="th-section-title">
+              <Activity size={14} /> 执行轨迹（Trace Timeline &amp; Snapshot Diff）
+            </h2>
+            {selectedSession &&
+              (selectedSession.status === 'running' || selectedSession.status === 'waiting_approval') &&
+              onCancelSession && (
+                <button
+                  type="button"
+                  className="th-btn-reject"
+                  onClick={() => onCancelSession(selectedSession.id)}
+                >
+                  <Square size={11} /> 中断运行
+                </button>
+              )}
+          </div>
           <div className="th-steps">
             {steps.map((st) => (
               <article key={st.id} className={`th-step th-step-${st.kind}`}>

@@ -10,6 +10,7 @@ function WorkbenchContainer() {
   const qc = useQueryClient();
   const { selectedSessionId, setSelectedSessionId, bumpLiveEvent } = useWorkbenchStore();
 
+  const statusQ = useQuery({ queryKey: ['system-status'], queryFn: api.getSystemStatus, refetchInterval: 5000 });
   const sessionsQ = useQuery({ queryKey: ['sessions'], queryFn: api.listSessions });
   const activeSessionId = selectedSessionId ?? sessionsQ.data?.[0]?.id ?? null;
 
@@ -22,7 +23,6 @@ function WorkbenchContainer() {
   const poolQ = useQuery({ queryKey: ['pool'], queryFn: api.getPoolStats, refetchInterval: 5000 });
   const evalsQ = useQuery({ queryKey: ['evals'], queryFn: api.listEvals });
 
-  // Live SSE subscription for the currently selected session.
   useEffect(() => {
     if (!activeSessionId || typeof EventSource === 'undefined') return;
     const es = new EventSource(`/api/sessions/${activeSessionId}/events`);
@@ -32,10 +32,12 @@ function WorkbenchContainer() {
       void qc.invalidateQueries({ queryKey: ['sessions'] });
       void qc.invalidateQueries({ queryKey: ['approvals'] });
       void qc.invalidateQueries({ queryKey: ['pool'] });
+      void qc.invalidateQueries({ queryKey: ['system-status'] });
     };
     es.addEventListener('step_recorded', refresh);
     es.addEventListener('approval_required', refresh);
     es.addEventListener('approval_resolved', refresh);
+    es.addEventListener('run_cancelled', refresh);
     es.addEventListener('run_finished', refresh);
     return () => es.close();
   }, [activeSessionId, bumpLiveEvent, qc]);
@@ -58,6 +60,15 @@ function WorkbenchContainer() {
     },
   });
 
+  const cancelMut = useMutation({
+    mutationFn: (sessionId: string) => api.cancelSession(sessionId),
+    onSuccess: (sess) => {
+      void qc.invalidateQueries({ queryKey: ['sessions'] });
+      void qc.invalidateQueries({ queryKey: ['steps', sess.id] });
+      void qc.invalidateQueries({ queryKey: ['approvals'] });
+    },
+  });
+
   const forkMut = useMutation({
     mutationFn: ({ sessionId, stepId }: { sessionId: string; stepId: string }) =>
       api.forkSession(sessionId, stepId, 'Try an alternative fix on this Time-Travel branch'),
@@ -69,8 +80,21 @@ function WorkbenchContainer() {
   });
 
   const approveMut = useMutation({
-    mutationFn: ({ approvalId, approve }: { approvalId: string; approve: boolean }) =>
-      api.resolveApproval(approvalId, approve, approve ? 'approved in workbench' : 'rejected in workbench'),
+    mutationFn: ({
+      approvalId,
+      approve,
+      rememberRule,
+    }: {
+      approvalId: string;
+      approve: boolean;
+      rememberRule?: boolean;
+    }) =>
+      api.resolveApproval(
+        approvalId,
+        approve,
+        approve ? 'approved in workbench' : 'rejected in workbench',
+        Boolean(rememberRule),
+      ),
     onSuccess: (sess) => {
       void qc.invalidateQueries({ queryKey: ['sessions'] });
       void qc.invalidateQueries({ queryKey: ['steps', sess.id] });
@@ -93,12 +117,22 @@ function WorkbenchContainer() {
       steps={stepsQ.data ?? []}
       pendingApprovals={approvalsQ.data ?? []}
       evalRuns={evalsQ.data ?? []}
-      poolStats={poolQ.data ?? null}
+      poolStats={poolQ.data ?? statusQ.data?.pool_stats ?? null}
+      systemStatus={statusQ.data ?? null}
       onCreateSession={(title, prompt) => createMut.mutate({ title, prompt })}
+      onCancelSession={(sessionId) => cancelMut.mutate(sessionId)}
       onForkStep={(sessionId, stepId) => forkMut.mutate({ sessionId, stepId })}
-      onResolveApproval={(approvalId, approve) => approveMut.mutate({ approvalId, approve })}
+      onResolveApproval={(approvalId, approve, rememberRule) =>
+        approveMut.mutate({ approvalId, approve, rememberRule })
+      }
       onRunEval={() => evalMut.mutate()}
-      isBusy={createMut.isPending || forkMut.isPending || approveMut.isPending || evalMut.isPending}
+      isBusy={
+        createMut.isPending ||
+        cancelMut.isPending ||
+        forkMut.isPending ||
+        approveMut.isPending ||
+        evalMut.isPending
+      }
     />
   );
 }

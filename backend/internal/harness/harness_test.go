@@ -286,3 +286,77 @@ func TestRunner_StrictOpenAIToolCallIDAndCompactionFidelity(t *testing.T) {
 		t.Fatalf("expected compacted history to preserve recent messages alongside summary, got len=%d msgs=%+v", len(lastMsgs), lastMsgs)
 	}
 }
+
+type blockingLLM struct {
+	started chan struct{}
+}
+
+func (b *blockingLLM) Complete(ctx context.Context, _ llm.Request) (*llm.Response, error) {
+	select {
+	case <-b.started:
+	default:
+		close(b.started)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRunner_AsyncCancelAndClosedLoopPolicyMemory(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Living System Time Law (Interruptibility): StartSessionAsync + CancelSession stops cleanly.
+	bLLM := &blockingLLM{started: make(chan struct{})}
+	runnerCancel, stCancel, _, _ := setupHarnessTestEnv(t, bLLM)
+	asyncSess, err := runnerCancel.StartSessionAsync(ctx, harness.StartSessionRequest{
+		Title:  "Long Running Task",
+		Prompt: "Analyze large codebase",
+		Model:  "slow-mock",
+		Flags:  model.DefaultHarnessFlags(),
+	})
+	if err != nil || asyncSess.Status != model.SessionStatusRunning {
+		t.Fatalf("expected running async session, got %+v err=%v", asyncSess, err)
+	}
+	<-bLLM.started
+
+	cancelled, err := runnerCancel.CancelSession(ctx, asyncSess.ID)
+	if err != nil || cancelled.Status != model.SessionStatusCancelled {
+		t.Fatalf("expected cancelled status, got %+v err=%v", cancelled, err)
+	}
+	persisted, _ := stCancel.GetSession(ctx, asyncSess.ID)
+	if persisted.Status != model.SessionStatusCancelled {
+		t.Fatalf("expected persisted cancelled status, got %s", persisted.Status)
+	}
+
+	// 2. Living System Invariants 2 & 7: Approval carries human ContextSummary,
+	// and resolving with rememberRule=true changes future policy decisions (closed loop!).
+	scripted := llm.NewScriptedProvider([]llm.Response{
+		{ToolCalls: []llm.ToolCall{{ID: "c1", Name: "run_shell", Args: map[string]any{"cmd": "git push origin main"}}}},
+		// Second attempt of the same command MUST now be auto-denied without waiting for human again!
+		{ToolCalls: []llm.ToolCall{{ID: "c2", Name: "run_shell", Args: map[string]any{"cmd": "git push origin main"}}}},
+		{FinalText: "Understood, stopped trying git push."},
+	})
+	runnerLoop, stLoop, _, _ := setupHarnessTestEnv(t, scripted)
+	sess, err := runnerLoop.StartSession(ctx, harness.StartSessionRequest{
+		Title:  "Closed Loop Approval",
+		Prompt: "Push changes to remote",
+		Model:  "scripted-mock",
+		Flags:  model.DefaultHarnessFlags(),
+	})
+	if err != nil || sess.Status != model.SessionStatusWaitingApproval {
+		t.Fatalf("expected waiting_approval, got %+v err=%v", sess, err)
+	}
+	aps, _ := stLoop.ListApprovalsBySession(ctx, sess.ID)
+	if len(aps) != 1 || aps[0].ContextSummary == "" {
+		t.Fatalf("expected approval with non-empty human handoff ContextSummary, got %+v", aps)
+	}
+
+	// Reject AND remember rule -> next turn's identical git push is auto-denied without re-prompting!
+	resumed, err := runnerLoop.ResolveApprovalWithOptions(ctx, aps[0].ID, false, "never push in this session", true)
+	if err != nil || resumed.Status != model.SessionStatusCompleted {
+		t.Fatalf("expected session to complete cleanly after remembered deny rule, got status=%s err=%v", resumed.Status, err)
+	}
+	apsAfter, _ := stLoop.ListApprovalsBySession(ctx, sess.ID)
+	if len(apsAfter) != 1 {
+		t.Fatalf("expected closed-loop rule to auto-deny 2nd push without creating a 2nd approval, got %d approvals", len(apsAfter))
+	}
+}

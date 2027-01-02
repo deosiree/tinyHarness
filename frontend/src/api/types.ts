@@ -21,7 +21,7 @@ export interface Session {
   fork_from_step_id?: string;
   workspace_id: string;
   model: string;
-  status: 'pending' | 'running' | 'waiting_approval' | 'completed' | 'failed';
+  status: 'pending' | 'running' | 'waiting_approval' | 'completed' | 'cancelled' | 'failed';
   harness_flags_json: string;
   total_tokens: number;
   error_message?: string;
@@ -49,6 +49,7 @@ export interface Approval {
   tool_name: string;
   args_json: string;
   reason: string;
+  context_summary?: string;
   status: 'pending' | 'approved' | 'rejected';
   comment?: string;
 }
@@ -73,6 +74,21 @@ export interface PoolStats {
   WarmHits: number;
   ColdStarts: number;
   Hibernations: number;
+}
+
+export interface SystemStatus {
+  sandbox_driver: string;
+  security_warning?: string;
+  llm_mode: string;
+  allowed_hosts: string[];
+  idle_ttl_sec: number;
+  auth_enabled: boolean;
+  egress_metrics: {
+    allowed: number;
+    blocked: number;
+    injected: number;
+  };
+  pool_stats: PoolStats;
 }
 
 export interface ApiEnvelope<T> {

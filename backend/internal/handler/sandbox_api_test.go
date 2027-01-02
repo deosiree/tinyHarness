@@ -209,4 +209,13 @@ func TestSandboxControlPlaneAPI_ApprovalGateAndCwdIsolation(t *testing.T) {
 	if wEscape.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for escaping cwd, got status=%d body=%s", wEscape.Code, wEscape.Body.String())
 	}
+
+	// 5. Server-side grep searches remote workspace in a single HTTP request (eliminating N+1 reads).
+	wGrep := postJSON("/api/sandboxes/"+sbxID+"/grep", map[string]any{
+		"pattern":     "INSIDE-SUB",
+		"ignore_case": true,
+	})
+	if wGrep.Code != http.StatusOK || !strings.Contains(wGrep.Body.String(), "sub/info.txt:1: inside-sub") {
+		t.Fatalf("expected server-side grep match, got status=%d body=%s", wGrep.Code, wGrep.Body.String())
+	}
 }

@@ -3,8 +3,11 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,21 +27,39 @@ type Dependencies struct {
 	Pool      *sandbox.WarmPool
 	Policy    gateway.PolicyEngine
 	Context   ContextManager
+	Tools     *ToolRegistry
 	LLM       llm.Provider
 	Events    *EventHub
 	MaxTurns  int
 }
 
 type StartSessionRequest struct {
-	Title        string            `json:"title"`
-	Prompt       string            `json:"prompt"`
-	Model        string            `json:"model"`
+	Title        string             `json:"title"`
+	Prompt       string             `json:"prompt"`
+	Model        string             `json:"model"`
 	Flags        model.HarnessFlags `json:"flags"`
-	InitialFiles map[string]string `json:"initial_files,omitempty"`
+	InitialFiles map[string]string  `json:"initial_files,omitempty"`
+}
+
+type rememberedRule struct {
+	toolName string
+	key      string // normalized args signature or command prefix
+	decision gateway.Decision
+	reason   string
+}
+
+type activeRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 type Runner struct {
 	deps Dependencies
+
+	mu           sync.Mutex
+	sessionLocks map[string]*sync.Mutex
+	activeRuns   map[string]*activeRun
+	sessionRules map[string][]rememberedRule
 }
 
 func NewRunner(deps Dependencies) *Runner {
@@ -51,38 +72,103 @@ func NewRunner(deps Dependencies) *Runner {
 	if deps.Events == nil {
 		deps.Events = NewEventHub()
 	}
+	if deps.Tools == nil {
+		deps.Tools = NewBuiltinToolRegistry(deps.Workspace, deps.Pool)
+	}
 	if deps.MaxTurns <= 0 {
 		deps.MaxTurns = 12
 	}
-	return &Runner{deps: deps}
-}
-
-func BuiltinToolDefinitions() []llm.ToolDefinition {
-	return []llm.ToolDefinition{
-		{
-			Name:        "read_file",
-			Description: "Read a file inside the isolated workspace",
-			Parameters:  map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}},
-		},
-		{
-			Name:        "write_file",
-			Description: "Write or update a file inside the isolated workspace (auto-snapshotted)",
-			Parameters:  map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}, "required": []string{"path", "content"}},
-		},
-		{
-			Name:        "list_files",
-			Description: "List files in the isolated workspace",
-			Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-		{
-			Name:        "run_shell",
-			Description: "Run a shell command inside the attached compute sandbox",
-			Parameters:  map[string]any{"type": "object", "properties": map[string]any{"cmd": map[string]any{"type": "string"}}, "required": []string{"cmd"}},
-		},
+	return &Runner{
+		deps:         deps,
+		sessionLocks: make(map[string]*sync.Mutex),
+		activeRuns:   make(map[string]*activeRun),
+		sessionRules: make(map[string][]rememberedRule),
 	}
 }
 
+func (r *Runner) lockSession(sessionID string) *sync.Mutex {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l, ok := r.sessionLocks[sessionID]
+	if !ok {
+		l = &sync.Mutex{}
+		r.sessionLocks[sessionID] = l
+	}
+	return l
+}
+
+// StartSession initializes a workspace + session and executes synchronously until completion or approval pause.
 func (r *Runner) StartSession(ctx context.Context, req StartSessionRequest) (*model.Session, error) {
+	sess, err := r.prepareSession(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return r.runTracked(ctx, sess)
+}
+
+// StartSessionAsync initializes the session immediately (returning session_id for live SSE streaming)
+// and executes the agent loop in a cancellable background goroutine.
+func (r *Runner) StartSessionAsync(ctx context.Context, req StartSessionRequest) (*model.Session, error) {
+	sess, err := r.prepareSession(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	ar := &activeRun{cancel: cancel, done: make(chan struct{})}
+	r.mu.Lock()
+	r.activeRuns[sess.ID] = ar
+	r.mu.Unlock()
+
+	go func() {
+		defer close(ar.done)
+		defer func() {
+			r.mu.Lock()
+			if r.activeRuns[sess.ID] == ar {
+				delete(r.activeRuns, sess.ID)
+			}
+			r.mu.Unlock()
+		}()
+		_, _ = r.executeLoopLocked(runCtx, sess)
+	}()
+
+	cp := *sess
+	return &cp, nil
+}
+
+// CancelSession interrupts an in-flight session promptly and persists cancelled status.
+func (r *Runner) CancelSession(ctx context.Context, sessionID string) (*model.Session, error) {
+	r.mu.Lock()
+	ar, running := r.activeRuns[sessionID]
+	r.mu.Unlock()
+
+	if running {
+		ar.cancel()
+		select {
+		case <-ar.done:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	sess, err := r.deps.Store.GetSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if sess.Status == model.SessionStatusRunning || sess.Status == model.SessionStatusWaitingApproval || sess.Status == model.SessionStatusPending {
+		sess.Status = model.SessionStatusCancelled
+		sess.ErrorMessage = "cancelled by operator"
+		if err := r.deps.Store.UpdateSession(ctx, sess); err != nil {
+			return nil, err
+		}
+		r.deps.Events.Publish(Event{
+			Type:      "run_cancelled",
+			SessionID: sess.ID,
+			Payload:   map[string]string{"status": string(sess.Status)},
+		})
+	}
+	return sess, nil
+}
+
+func (r *Runner) prepareSession(ctx context.Context, req StartSessionRequest) (*model.Session, error) {
 	if req.Model == "" {
 		req.Model = "demo-mock"
 	}
@@ -124,7 +210,6 @@ func (r *Runner) StartSession(ctx context.Context, req StartSessionRequest) (*mo
 		return nil, err
 	}
 
-	// Step 1: record user prompt & baseline snapshotID so even step 1 can be forked!
 	userInput, _ := json.Marshal(map[string]string{"prompt": req.Prompt})
 	if err := r.appendStep(ctx, sess, &model.Step{
 		ID:         "step-" + uuid.NewString()[:8],
@@ -136,16 +221,48 @@ func (r *Runner) StartSession(ctx context.Context, req StartSessionRequest) (*mo
 	}); err != nil {
 		return nil, err
 	}
+	return sess, nil
+}
 
-	return r.executeLoop(ctx, sess)
+func (r *Runner) runTracked(ctx context.Context, sess *model.Session) (*model.Session, error) {
+	runCtx, cancel := context.WithCancel(ctx)
+	ar := &activeRun{cancel: cancel, done: make(chan struct{})}
+	r.mu.Lock()
+	r.activeRuns[sess.ID] = ar
+	r.mu.Unlock()
+	defer func() {
+		close(ar.done)
+		r.mu.Lock()
+		if r.activeRuns[sess.ID] == ar {
+			delete(r.activeRuns, sess.ID)
+		}
+		r.mu.Unlock()
+	}()
+	return r.executeLoopLocked(runCtx, sess)
 }
 
 func (r *Runner) ResolveApproval(ctx context.Context, approvalID string, approve bool, comment string) (*model.Session, error) {
+	return r.ResolveApprovalWithOptions(ctx, approvalID, approve, comment, false)
+}
+
+// ResolveApprovalWithOptions resolves a pending human gate and optionally remembers the decision
+// as a session-scoped policy rule (Living System Invariant 7: closed feedback loop).
+func (r *Runner) ResolveApprovalWithOptions(ctx context.Context, approvalID string, approve bool, comment string, rememberRule bool) (*model.Session, error) {
 	ap, err := r.deps.Store.GetApproval(ctx, approvalID)
 	if err != nil {
 		return nil, err
 	}
+
+	l := r.lockSession(ap.SessionID)
+	l.Lock()
+	// Re-read approval under per-session lock to guard against double-click races.
+	ap, err = r.deps.Store.GetApproval(ctx, approvalID)
+	if err != nil {
+		l.Unlock()
+		return nil, err
+	}
 	if ap.Status != model.ApprovalStatusPending {
+		l.Unlock()
 		return nil, fmt.Errorf("approval %s already resolved (%s)", ap.ID, ap.Status)
 	}
 
@@ -154,37 +271,63 @@ func (r *Runner) ResolveApproval(ctx context.Context, approvalID string, approve
 		status = model.ApprovalStatusApproved
 	}
 	if err := r.deps.Store.ResolveApproval(ctx, ap.ID, status, comment); err != nil {
+		l.Unlock()
 		return nil, err
+	}
+
+	var args map[string]any
+	_ = json.Unmarshal([]byte(ap.ArgsJSON), &args)
+
+	if rememberRule {
+		dec := gateway.DecisionDeny
+		reason := fmt.Sprintf("remembered human rejection: %s", comment)
+		if approve {
+			dec = gateway.DecisionAllow
+			reason = fmt.Sprintf("remembered human approval: %s", comment)
+		}
+		r.rememberSessionRule(ap.SessionID, rememberedRule{
+			toolName: ap.ToolName,
+			key:      toolRuleKey(ap.ToolName, args),
+			decision: dec,
+			reason:   reason,
+		})
 	}
 
 	sess, err := r.deps.Store.GetSession(ctx, ap.SessionID)
 	if err != nil {
+		l.Unlock()
 		return nil, err
 	}
 	sess.Status = model.SessionStatusRunning
-	_ = r.deps.Store.UpdateSession(ctx, sess)
+	if err := r.deps.Store.UpdateSession(ctx, sess); err != nil {
+		l.Unlock()
+		return nil, err
+	}
 
 	r.deps.Events.Publish(Event{
 		Type:      "approval_resolved",
 		SessionID: sess.ID,
-		Payload:   map[string]any{"approval_id": ap.ID, "status": status, "comment": comment},
+		Payload: map[string]any{
+			"approval_id":   ap.ID,
+			"status":        status,
+			"comment":       comment,
+			"remember_rule": rememberRule,
+		},
 	})
 
 	steps, err := r.deps.Store.ListSteps(ctx, sess.ID)
 	if err != nil {
+		l.Unlock()
 		return nil, err
 	}
 	nextSeq := len(steps) + 1
-
-	var args map[string]any
-	_ = json.Unmarshal([]byte(ap.ArgsJSON), &args)
 
 	if !approve {
 		outJSON, _ := json.Marshal(map[string]any{
 			"blocked": true,
 			"error":   fmt.Sprintf("Human rejected tool call %s: %s", ap.ToolName, comment),
 		})
-		_ = r.appendStep(ctx, sess, &model.Step{
+		if err := r.appendStep(ctx, sess, &model.Step{
 			ID:         "step-" + uuid.NewString()[:8],
 			SessionID:  sess.ID,
 			Seq:        nextSeq,
@@ -193,17 +336,19 @@ func (r *Runner) ResolveApproval(ctx context.Context, approvalID string, approve
 			ToolCallID: ap.ToolCallID,
 			InputJSON:  ap.ArgsJSON,
 			OutputJSON: string(outJSON),
-		})
-		return r.executeLoop(ctx, sess)
+		}); err != nil {
+			l.Unlock()
+			return nil, err
+		}
+		l.Unlock()
+		return r.runTracked(ctx, sess)
 	}
 
-	// Approved: execute the pending tool call inside an attached sandbox.
 	sbxID, err := r.attachSandbox(ctx, sess)
 	if err != nil {
+		l.Unlock()
 		return r.failSession(ctx, sess, err)
 	}
-	defer r.hibernateSandbox(ctx, sess, sbxID)
-
 	callID := ap.ToolCallID
 	if callID == "" {
 		callID = ap.StepID
@@ -213,10 +358,13 @@ func (r *Runner) ResolveApproval(ctx context.Context, approvalID string, approve
 		Name: ap.ToolName,
 		Args: args,
 	})
+	r.hibernateSandbox(ctx, sess, sbxID)
 	if err := r.appendStep(ctx, sess, toolStep); err != nil {
+		l.Unlock()
 		return nil, err
 	}
-	return r.executeLoop(ctx, sess)
+	l.Unlock()
+	return r.runTracked(ctx, sess)
 }
 
 func (r *Runner) ForkSession(ctx context.Context, parentSessionID, stepID, newPrompt string) (*model.Session, error) {
@@ -237,7 +385,6 @@ func (r *Runner) ForkSession(ctx context.Context, parentSessionID, stepID, newPr
 		return nil, err
 	}
 
-	// Find the most recent snapshot at or before targetStep.
 	var snapID string
 	for i := len(history) - 1; i >= 0; i-- {
 		if history[i].SnapshotID != "" {
@@ -283,7 +430,6 @@ func (r *Runner) ForkSession(ctx context.Context, parentSessionID, stepID, newPr
 		return nil, err
 	}
 
-	// Copy historical steps up to fork point into the new branch session.
 	seq := 0
 	for _, old := range history {
 		seq++
@@ -299,14 +445,16 @@ func (r *Runner) ForkSession(ctx context.Context, parentSessionID, stepID, newPr
 	if strings.TrimSpace(newPrompt) != "" {
 		seq++
 		inJSON, _ := json.Marshal(map[string]string{"prompt": newPrompt})
-		_ = r.appendStep(ctx, child, &model.Step{
+		if err := r.appendStep(ctx, child, &model.Step{
 			ID:         "step-" + uuid.NewString()[:8],
 			SessionID:  child.ID,
 			Seq:        seq,
 			Kind:       model.StepKindUser,
 			InputJSON:  string(inJSON),
 			SnapshotID: forkPaths.BaselineID,
-		})
+		}); err != nil {
+			return nil, err
+		}
 	}
 
 	r.deps.Events.Publish(Event{
@@ -315,20 +463,28 @@ func (r *Runner) ForkSession(ctx context.Context, parentSessionID, stepID, newPr
 		Payload:   map[string]any{"parent_session_id": parent.ID, "fork_from_step_id": targetStep.ID, "snapshot_id": snapID},
 	})
 
-	return r.executeLoop(ctx, child)
+	return r.runTracked(ctx, child)
 }
 
-func (r *Runner) executeLoop(ctx context.Context, sess *model.Session) (*model.Session, error) {
+func (r *Runner) executeLoopLocked(ctx context.Context, sess *model.Session) (*model.Session, error) {
+	l := r.lockSession(sess.ID)
+	l.Lock()
+	defer l.Unlock()
+
 	sbxID, err := r.attachSandbox(ctx, sess)
 	if err != nil {
 		return r.failSession(ctx, sess, err)
 	}
-	defer r.hibernateSandbox(ctx, sess, sbxID)
+	defer r.hibernateSandbox(context.Background(), sess, sbxID)
 
 	flags := sess.Flags()
-	tools := BuiltinToolDefinitions()
+	tools := r.deps.Tools.Definitions()
 
 	for turn := 0; turn < r.deps.MaxTurns; turn++ {
+		if ctx.Err() != nil {
+			return r.markCancelled(sess)
+		}
+
 		steps, err := r.deps.Store.ListSteps(ctx, sess.ID)
 		if err != nil {
 			return r.failSession(ctx, sess, err)
@@ -345,14 +501,16 @@ func (r *Runner) executeLoop(ctx context.Context, sess *model.Session) (*model.S
 				cJSON, _ := json.Marshal(cRes)
 				tbJSON, _ := json.Marshal(breakdown)
 				seq++
-				_ = r.appendStep(ctx, sess, &model.Step{
+				if err := r.appendStep(ctx, sess, &model.Step{
 					ID:                 "step-" + uuid.NewString()[:8],
 					SessionID:          sess.ID,
 					Seq:                seq,
 					Kind:               model.StepKindCompaction,
 					OutputJSON:         string(cJSON),
 					TokenBreakdownJSON: string(tbJSON),
-				})
+				}); err != nil {
+					return r.failSession(ctx, sess, err)
+				}
 			}
 		}
 
@@ -364,6 +522,9 @@ func (r *Runner) executeLoop(ctx context.Context, sess *model.Session) (*model.S
 			Tools:        tools,
 		})
 		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return r.markCancelled(sess)
+			}
 			return r.failSession(ctx, sess, err)
 		}
 
@@ -389,10 +550,11 @@ func (r *Runner) executeLoop(ctx context.Context, sess *model.Session) (*model.S
 			return nil, err
 		}
 
-		// No tool calls -> agent completed cleanly.
 		if len(resp.ToolCalls) == 0 {
 			sess.Status = model.SessionStatusCompleted
-			_ = r.deps.Store.UpdateSession(ctx, sess)
+			if err := r.deps.Store.UpdateSession(ctx, sess); err != nil {
+				log.Printf("harness: update completed session %s failed: %v", sess.ID, err)
+			}
 			r.deps.Events.Publish(Event{
 				Type:      "run_finished",
 				SessionID: sess.ID,
@@ -401,19 +563,18 @@ func (r *Runner) executeLoop(ctx context.Context, sess *model.Session) (*model.S
 			return sess, nil
 		}
 
-		// Execute requested tool calls under PolicyGate + auto-snapshot.
 		for _, tc := range resp.ToolCalls {
+			if ctx.Err() != nil {
+				return r.markCancelled(sess)
+			}
 			if flags.PolicyGate {
-				decision, reason := r.deps.Policy.Evaluate(ctx, gateway.ToolCall{
-					ToolName: tc.Name,
-					Args:     tc.Args,
-				})
+				decision, reason := r.evaluatePolicy(ctx, sess.ID, tc)
 				switch decision {
 				case gateway.DecisionDeny:
 					seq++
 					inJSON, _ := json.Marshal(tc.Args)
 					denyOut, _ := json.Marshal(map[string]any{"blocked": true, "policy_decision": "deny", "error": reason})
-					_ = r.appendStep(ctx, sess, &model.Step{
+					if err := r.appendStep(ctx, sess, &model.Step{
 						ID:         "step-" + uuid.NewString()[:8],
 						SessionID:  sess.ID,
 						Seq:        seq,
@@ -422,27 +583,30 @@ func (r *Runner) executeLoop(ctx context.Context, sess *model.Session) (*model.S
 						ToolCallID: tc.ID,
 						InputJSON:  string(inJSON),
 						OutputJSON: string(denyOut),
-					})
+					}); err != nil {
+						return nil, err
+					}
 					continue
 				case gateway.DecisionRequireApproval:
 					seq++
 					argsBytes, _ := json.Marshal(tc.Args)
 					apStepID := "step-" + uuid.NewString()[:8]
 					ap := &model.Approval{
-						ID:         "ap-" + uuid.NewString()[:8],
-						SessionID:  sess.ID,
-						StepID:     apStepID,
-						ToolName:   tc.Name,
-						ToolCallID: tc.ID,
-						ArgsJSON:   string(argsBytes),
-						Reason:     reason,
-						Status:     model.ApprovalStatusPending,
+						ID:             "ap-" + uuid.NewString()[:8],
+						SessionID:      sess.ID,
+						StepID:         apStepID,
+						ToolName:       tc.Name,
+						ToolCallID:     tc.ID,
+						ArgsJSON:       string(argsBytes),
+						Reason:         reason,
+						ContextSummary: buildApprovalContextSummary(sess, steps, tc),
+						Status:         model.ApprovalStatusPending,
 					}
 					if err := r.deps.Store.CreateApproval(ctx, ap); err != nil {
 						return r.failSession(ctx, sess, err)
 					}
 					apOut, _ := json.Marshal(ap)
-					_ = r.appendStep(ctx, sess, &model.Step{
+					if err := r.appendStep(ctx, sess, &model.Step{
 						ID:         apStepID,
 						SessionID:  sess.ID,
 						Seq:        seq,
@@ -451,9 +615,13 @@ func (r *Runner) executeLoop(ctx context.Context, sess *model.Session) (*model.S
 						ToolCallID: tc.ID,
 						InputJSON:  string(argsBytes),
 						OutputJSON: string(apOut),
-					})
+					}); err != nil {
+						return nil, err
+					}
 					sess.Status = model.SessionStatusWaitingApproval
-					_ = r.deps.Store.UpdateSession(ctx, sess)
+					if err := r.deps.Store.UpdateSession(ctx, sess); err != nil {
+						log.Printf("harness: update waiting_approval session %s failed: %v", sess.ID, err)
+					}
 					r.deps.Events.Publish(Event{
 						Type:      "approval_required",
 						SessionID: sess.ID,
@@ -472,63 +640,75 @@ func (r *Runner) executeLoop(ctx context.Context, sess *model.Session) (*model.S
 	}
 
 	sess.Status = model.SessionStatusCompleted
-	_ = r.deps.Store.UpdateSession(ctx, sess)
+	if err := r.deps.Store.UpdateSession(ctx, sess); err != nil {
+		log.Printf("harness: update session %s failed: %v", sess.ID, err)
+	}
 	return sess, nil
+}
+
+func (r *Runner) evaluatePolicy(ctx context.Context, sessionID string, tc llm.ToolCall) (gateway.Decision, string) {
+	key := toolRuleKey(tc.Name, tc.Args)
+	r.mu.Lock()
+	rules := append([]rememberedRule(nil), r.sessionRules[sessionID]...)
+	r.mu.Unlock()
+	for i := len(rules) - 1; i >= 0; i-- {
+		if rules[i].toolName == tc.Name && rules[i].key == key {
+			return rules[i].decision, rules[i].reason
+		}
+	}
+	return r.deps.Policy.Evaluate(ctx, gateway.ToolCall{
+		ToolName: tc.Name,
+		Args:     tc.Args,
+	})
+}
+
+func (r *Runner) rememberSessionRule(sessionID string, rule rememberedRule) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sessionRules[sessionID] = append(r.sessionRules[sessionID], rule)
+}
+
+func toolRuleKey(toolName string, args map[string]any) string {
+	if toolName == "run_shell" {
+		if cmd, ok := args["cmd"].(string); ok {
+			fields := strings.Fields(strings.ToLower(cmd))
+			if len(fields) >= 2 {
+				return fields[0] + " " + fields[1]
+			}
+			if len(fields) == 1 {
+				return fields[0]
+			}
+		}
+	}
+	b, _ := json.Marshal(args)
+	return string(b)
+}
+
+func buildApprovalContextSummary(sess *model.Session, steps []model.Step, tc llm.ToolCall) string {
+	var parts []string
+	parts = append(parts, fmt.Sprintf("Task: %s (steps so far: %d)", sess.Title, len(steps)))
+	recentTools := 0
+	for i := len(steps) - 1; i >= 0 && recentTools < 2; i-- {
+		if steps[i].Kind == model.StepKindTool {
+			parts = append(parts, fmt.Sprintf("Recent #%d %s (snap=%s)", steps[i].Seq, steps[i].ToolName, steps[i].SnapshotID))
+			recentTools++
+		}
+	}
+	parts = append(parts, fmt.Sprintf("Pending action: %s — approving will execute inside sandbox %s; rejecting feeds reason back to model.", tc.Name, sess.WorkspaceID))
+	return strings.Join(parts, " | ")
 }
 
 func (r *Runner) runSingleTool(ctx context.Context, sess *model.Session, sbxID string, seq int, tc llm.ToolCall) *model.Step {
 	start := time.Now()
 	inJSON, _ := json.Marshal(tc.Args)
-	resultPayload := map[string]any{}
-	mutated := false
 
-	switch tc.Name {
-	case "read_file":
-		path, _ := tc.Args["path"].(string)
-		content, err := r.deps.Workspace.ReadFile(ctx, sess.WorkspaceID, path)
-		if err != nil {
-			resultPayload["error"] = err.Error()
-		} else {
-			resultPayload["content"] = content
-		}
-	case "write_file":
-		path, _ := tc.Args["path"].(string)
-		content, _ := tc.Args["content"].(string)
-		if err := r.deps.Workspace.WriteFile(ctx, sess.WorkspaceID, path, content); err != nil {
-			resultPayload["error"] = err.Error()
-		} else {
-			resultPayload["ok"] = true
-			resultPayload["path"] = path
-			mutated = true
-		}
-	case "list_files":
-		files, err := r.deps.Workspace.ListFiles(ctx, sess.WorkspaceID)
-		if err != nil {
-			resultPayload["error"] = err.Error()
-		} else {
-			resultPayload["files"] = files
-		}
-	case "run_shell":
-		cmd, _ := tc.Args["cmd"].(string)
-		res, err := r.deps.Pool.Exec(ctx, sbxID, sandbox.ExecCommand{
-			Command: cmd,
-			Timeout: 15 * time.Second,
-		})
-		if res != nil {
-			resultPayload["stdout"] = res.Stdout
-			resultPayload["stderr"] = res.Stderr
-			resultPayload["exit_code"] = res.ExitCode
-		}
-		if err != nil {
-			resultPayload["error"] = err.Error()
-		}
-		mutated = true
-	default:
-		resultPayload["error"] = fmt.Sprintf("unknown tool %s", tc.Name)
-	}
+	execRes := r.deps.Tools.Execute(ctx, tc.Name, ToolExecContext{
+		WorkspaceID: sess.WorkspaceID,
+		SandboxID:   sbxID,
+	}, tc.Args)
 
 	var snapID, diffText string
-	if mutated && sess.Flags().AutoSnapshot {
+	if execRes.Mutated && sess.Flags().AutoSnapshot {
 		snap, err := r.deps.Workspace.Snapshot(ctx, sess.WorkspaceID, fmt.Sprintf("step-%d-%s", seq, tc.Name))
 		if err == nil && snap != nil {
 			snapID = snap.SnapshotID
@@ -536,7 +716,7 @@ func (r *Runner) runSingleTool(ctx context.Context, sess *model.Session, sbxID s
 		}
 	}
 
-	outJSON, _ := json.Marshal(resultPayload)
+	outJSON, _ := json.Marshal(execRes.Payload)
 	return &model.Step{
 		ID:         "step-" + uuid.NewString()[:8],
 		SessionID:  sess.ID,
@@ -567,7 +747,9 @@ func (r *Runner) attachSandbox(ctx context.Context, sess *model.Session) (string
 		ws.ActiveSandboxID = inst.ID
 		ws.Status = model.WorkspaceStatusActive
 		ws.LastActiveAt = time.Now()
-		_ = r.deps.Store.UpdateWorkspace(ctx, ws)
+		if err := r.deps.Store.UpdateWorkspace(ctx, ws); err != nil {
+			log.Printf("harness: update active workspace %s failed: %v", sess.WorkspaceID, err)
+		}
 	}
 	r.deps.Events.Publish(Event{
 		Type:      "sandbox_attached",
@@ -582,12 +764,16 @@ func (r *Runner) attachSandbox(ctx context.Context, sess *model.Session) (string
 }
 
 func (r *Runner) hibernateSandbox(ctx context.Context, sess *model.Session, sbxID string) {
-	_ = r.deps.Pool.Hibernate(ctx, sbxID)
+	if err := r.deps.Pool.Hibernate(ctx, sbxID); err != nil {
+		log.Printf("harness: hibernate sandbox %s failed: %v", sbxID, err)
+	}
 	if ws, err := r.deps.Store.GetWorkspace(ctx, sess.WorkspaceID); err == nil {
 		ws.ActiveSandboxID = ""
 		ws.Status = model.WorkspaceStatusHibernated
 		ws.LastActiveAt = time.Now()
-		_ = r.deps.Store.UpdateWorkspace(ctx, ws)
+		if err := r.deps.Store.UpdateWorkspace(ctx, ws); err != nil {
+			log.Printf("harness: update hibernated workspace %s failed: %v", sess.WorkspaceID, err)
+		}
 	}
 }
 
@@ -595,7 +781,9 @@ func (r *Runner) appendStep(ctx context.Context, sess *model.Session, st *model.
 	if err := r.deps.Store.CreateStep(ctx, st); err != nil {
 		return err
 	}
-	_ = r.deps.Store.UpdateSession(ctx, sess)
+	if err := r.deps.Store.UpdateSession(ctx, sess); err != nil {
+		log.Printf("harness: update session %s after step %d failed: %v", sess.ID, st.Seq, err)
+	}
 	r.deps.Events.Publish(Event{
 		Type:      "step_recorded",
 		SessionID: sess.ID,
@@ -604,10 +792,26 @@ func (r *Runner) appendStep(ctx context.Context, sess *model.Session, st *model.
 	return nil
 }
 
+func (r *Runner) markCancelled(sess *model.Session) (*model.Session, error) {
+	sess.Status = model.SessionStatusCancelled
+	sess.ErrorMessage = "cancelled by operator"
+	if err := r.deps.Store.UpdateSession(context.Background(), sess); err != nil {
+		log.Printf("harness: mark cancelled session %s failed: %v", sess.ID, err)
+	}
+	r.deps.Events.Publish(Event{
+		Type:      "run_cancelled",
+		SessionID: sess.ID,
+		Payload:   map[string]string{"status": string(sess.Status)},
+	})
+	return sess, nil
+}
+
 func (r *Runner) failSession(ctx context.Context, sess *model.Session, err error) (*model.Session, error) {
 	sess.Status = model.SessionStatusFailed
 	sess.ErrorMessage = err.Error()
-	_ = r.deps.Store.UpdateSession(ctx, sess)
+	if updErr := r.deps.Store.UpdateSession(context.Background(), sess); updErr != nil {
+		log.Printf("harness: update failed session %s error: %v", sess.ID, updErr)
+	}
 	r.deps.Events.Publish(Event{
 		Type:      "run_failed",
 		SessionID: sess.ID,
@@ -651,7 +855,6 @@ func rebuildMessages(steps []model.Step) []llm.Message {
 		case model.StepKindCompaction:
 			var c CompactionResult
 			_ = json.Unmarshal([]byte(st.OutputJSON), &c)
-			// Restore compacted summary plus the preserved recent messages cleanly.
 			rebuilt := make([]llm.Message, 0, 1+len(c.KeptMessages))
 			rebuilt = append(rebuilt, llm.Message{Role: "user", Content: c.Summary})
 			rebuilt = append(rebuilt, c.KeptMessages...)

@@ -125,3 +125,29 @@ func TestWarmPool_IdleTTLAutoHibernateReaper(t *testing.T) {
 		t.Fatalf("workspace file lost after idle reap: got %q err=%v", got, err)
 	}
 }
+
+func TestLocalProvider_OutputBoundedToPreventOOM(t *testing.T) {
+	ctx := context.Background()
+	lp := sandbox.NewLocalProvider(sandbox.LocalProviderConfig{
+		MaxOutputBytes: 1024,
+	})
+	inst, err := lp.Create(ctx, sandbox.SandboxSpec{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	_ = lp.AttachWorkspace(ctx, inst.ID, "ws-oom", t.TempDir())
+
+	// Produce ~64KB of output; provider must cap strictly near 1024 bytes with truncation marker.
+	res, err := lp.Exec(ctx, inst.ID, sandbox.ExecCommand{
+		Command: "head -c 65536 /dev/zero | tr '\\0' 'A'",
+	})
+	if err != nil {
+		t.Fatalf("Exec failed: %v", err)
+	}
+	if len(res.Stdout) > 1200 {
+		t.Fatalf("stdout was not bounded! got %d bytes", len(res.Stdout))
+	}
+	if !strings.Contains(res.Stdout, "truncated") {
+		t.Fatalf("expected truncation notice in capped stdout, got tail=%q", res.Stdout[max(0, len(res.Stdout)-80):])
+	}
+}

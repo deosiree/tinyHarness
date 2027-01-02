@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -142,9 +141,10 @@ func (d *DockerProvider) Exec(ctx context.Context, sandboxID string, cmd ExecCom
 
 	start := time.Now()
 	proc := exec.CommandContext(execCtx, "docker", args...)
-	var stdout, stderr bytes.Buffer
-	proc.Stdout = &stdout
-	proc.Stderr = &stderr
+	stdout := newLimitedBuffer(DefaultMaxOutputBytes)
+	stderr := newLimitedBuffer(DefaultMaxOutputBytes)
+	proc.Stdout = stdout
+	proc.Stderr = stderr
 
 	err = proc.Run()
 	dur := time.Since(start).Milliseconds()

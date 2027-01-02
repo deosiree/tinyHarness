@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 
 type LocalProviderConfig struct {
 	SimulatedColdStart time.Duration
+	MaxOutputBytes     int
 }
 
 // LocalProvider executes commands in an isolated working directory with sanitized environment.
@@ -110,9 +110,10 @@ func (p *LocalProvider) Exec(ctx context.Context, sandboxID string, cmd ExecComm
 	}
 	sh.Env = env
 
-	var stdout, stderr bytes.Buffer
-	sh.Stdout = &stdout
-	sh.Stderr = &stderr
+	stdout := newLimitedBuffer(p.cfg.MaxOutputBytes)
+	stderr := newLimitedBuffer(p.cfg.MaxOutputBytes)
+	sh.Stdout = stdout
+	sh.Stderr = stderr
 
 	err := sh.Run()
 	dur := time.Since(start).Milliseconds()
